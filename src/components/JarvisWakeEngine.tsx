@@ -34,6 +34,13 @@ function looksLikeInterviewQuestion(text: string): boolean {
   const t = text.trim().toLowerCase();
   if (!t) return false;
   if (t.includes("?")) return true;
+  if (
+    /\b(tell me|describe|explain|walk me through|how do you|how did you|what is your|what are your|who are you|why did you|can you|could you|give me an example|share an example)\b/.test(
+      t
+    )
+  ) {
+    return true;
+  }
   return /^(who|what|why|how|when|where|which|whose|can you|could you|would you|will you|tell me|describe|explain|walk me|give me an example|share an example|talk about|and|so|then)\b/.test(
     t
   );
@@ -131,6 +138,7 @@ export function JarvisWakeEngine() {
   const overlayLastGeneratedRef = useRef<string>("");
   const overlayCurrentAnswerRef = useRef<string>("");
   const overlayPendingQuestionRef = useRef<string>("");
+  const overlayPrevSentRef = useRef<string>("");
   const overlayRestartTimerRef = useRef<number | null>(null);
 
   const enabled = phase === "ready" && Boolean(voiceSettings?.wakeWordEnabled);
@@ -583,6 +591,9 @@ export function JarvisWakeEngine() {
     const statusBadge = doc.getElementById("overlay-status-badge");
     const subEl = doc.getElementById("nohby-overlay-sub");
 
+    // New recognition session: accumulated text starts empty again.
+    overlayPrevSentRef.current = "";
+
     overlayVoiceHandleRef.current = startLocalVoiceRecognition({
       language: lang,
       onInterim: (text: string) => {
@@ -591,12 +602,22 @@ export function JarvisWakeEngine() {
         if (!clean) return;
 
         if (activeOverlayTabRef.current === "meeting") {
+          // Chrome continuous recognition accumulates text across
+          // utterances — only the NEW delta since the last final is the
+          // current utterance. (Without this, question #2 arrives glued
+          // to question #1 and dedupe wrongly skips it.)
+          const prevSent = overlayPrevSentRef.current;
+          const delta = clean.startsWith(prevSent)
+            ? clean.slice(prevSent.length).trim()
+            : clean;
+          if (!delta) return;
+
           // Fully automatic: question-shaped speech is captured and answered
           // without any button. Non-question speech (the candidate speaking)
           // leaves the current question + answer untouched.
-          if (looksLikeInterviewQuestion(clean)) {
-            if (qEl) qEl.textContent = clean;
-            overlayCurrentQuestionRef.current = clean;
+          if (looksLikeInterviewQuestion(delta)) {
+            if (qEl) qEl.textContent = delta;
+            overlayCurrentQuestionRef.current = delta;
             if (badgeEl && !overlayGeneratingRef.current) {
               badgeEl.textContent = "● LISTENING (LIVE STT)";
               badgeEl.style.color = "#00D4FF";
@@ -609,15 +630,15 @@ export function JarvisWakeEngine() {
             if (overlayDebounceTimerRef.current) {
               window.clearTimeout(overlayDebounceTimerRef.current);
             }
-            const words = clean.split(/\s+/).length;
+            const words = delta.split(/\s+/).length;
             if (words >= 4) {
               overlayDebounceTimerRef.current = window.setTimeout(() => {
                 if (overlayGeneratingRef.current) {
                   // Answer generation is busy — queue the newest question.
-                  overlayPendingQuestionRef.current = clean;
+                  overlayPendingQuestionRef.current = delta;
                   return;
                 }
-                void generateOverlayAnswer(clean);
+                void generateOverlayAnswer(delta);
               }, 1400);
             }
           }
@@ -635,17 +656,26 @@ export function JarvisWakeEngine() {
         if (!clean) return;
 
         if (activeOverlayTabRef.current === "meeting") {
+          // Delta since the last final (see onInterim note). Advance the
+          // marker on EVERY final — including non-question speech — so the
+          // next utterance starts clean.
+          const prevSent = overlayPrevSentRef.current;
+          const delta = clean.startsWith(prevSent)
+            ? clean.slice(prevSent.length).trim()
+            : clean;
+          overlayPrevSentRef.current = clean;
+
           // Automatic: every question-shaped final utterance generates a
           // response immediately — no unlock click, ever.
-          if (looksLikeInterviewQuestion(clean)) {
-            if (qEl) qEl.textContent = clean;
-            overlayCurrentQuestionRef.current = clean;
-            const words = clean.split(/\s+/).length;
+          if (delta && looksLikeInterviewQuestion(delta)) {
+            if (qEl) qEl.textContent = delta;
+            overlayCurrentQuestionRef.current = delta;
+            const words = delta.split(/\s+/).length;
             if (words >= 3) {
               if (overlayGeneratingRef.current) {
-                overlayPendingQuestionRef.current = clean;
+                overlayPendingQuestionRef.current = delta;
               } else {
-                void generateOverlayAnswer(clean);
+                void generateOverlayAnswer(delta);
               }
             }
           }
