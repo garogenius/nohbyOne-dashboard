@@ -7,7 +7,7 @@ export interface SpeechRecognitionResultEvent {
     length: number;
     [index: number]: {
       isFinal: boolean;
-      [altIndex: number]: { transcript: string };
+      [altIndex: number]: { transcript: string; confidence?: number };
     };
   };
 }
@@ -142,8 +142,8 @@ export interface VoiceSessionHandle {
 
 export function startLocalVoiceRecognition(options: {
   language: string;
-  onInterim: (text: string) => void;
-  onFinal: (text: string) => void;
+  onInterim: (text: string, confidence: number) => void;
+  onFinal: (text: string, confidence: number) => void;
   onError: (error: string) => void;
   onEnd: () => void;
 }): VoiceSessionHandle | null {
@@ -160,25 +160,33 @@ export function startLocalVoiceRecognition(options: {
 
   recognition.onresult = (event) => {
     let interim = "";
+    let interimConfidence = 0;
+    let finalConfidence = 0;
     for (let i = event.resultIndex; i < event.results.length; i++) {
       const res = event.results[i];
       const text = res[0]?.transcript || "";
+      const confidence = typeof res[0]?.confidence === "number" ? res[0].confidence : 0;
       if (res.isFinal) {
         accumulatedFinal = `${accumulatedFinal} ${text}`.trim();
-        options.onFinal(accumulatedFinal);
+        finalConfidence = confidence;
+        options.onFinal(accumulatedFinal, confidence);
       } else {
         interim += text;
+        interimConfidence = confidence;
       }
     }
     const combined = `${accumulatedFinal} ${interim}`.trim();
     if (combined) {
-      options.onInterim(combined);
+      options.onInterim(combined, interim ? interimConfidence : finalConfidence);
     }
   };
 
   recognition.onerror = (evt) => {
     if (cancelled) return;
     if (evt.error === "language-not-supported" && recognition.lang !== "en-US") {
+      // Surface it instead of silently looping: callers restart with the
+      // configured language, so mutating this instance alone never fixes it.
+      options.onError("language-not-supported");
       recognition.lang = "en-US";
       return;
     }
@@ -192,7 +200,15 @@ export function startLocalVoiceRecognition(options: {
   try {
     recognition.start();
   } catch {
-    // Ignore start collision
+    // Start collision: Chrome allows one recognition session at a time, so
+    // start() throws while another loop (e.g. wake-word) still holds it.
+    // Notify the caller and fire onEnd so its restart loop retries once the
+    // other session has been cancelled, instead of dying silently forever.
+    window.setTimeout(() => {
+      if (cancelled) return;
+      options.onError("start-failed");
+      options.onEnd();
+    }, 50);
   }
 
   return {
@@ -216,14 +232,29 @@ export function startLocalVoiceRecognition(options: {
 
 export async function startMicLevelMonitor(
   onLevels: (bars: number[]) => void,
-  barCount = 12
+  barCount = 12,
+  deviceId?: string,
+  onVoiceActivity?: (speaking: boolean, level: number) => void
 ): Promise<() => void> {
   if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
     return () => {};
   }
 
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    let stream: MediaStream;
+    const audioConstraints: MediaTrackConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+    };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    } catch {
+      // Selected device unreachable (e.g. unplugged): fall back to default mic.
+      if (!deviceId) throw new Error("getUserMedia failed");
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    }
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -237,6 +268,7 @@ export async function startMicLevelMonitor(
     const data = new Uint8Array(analyser.frequencyBinCount);
     let rafId = 0;
     let active = true;
+    let voiceActive = false;
 
     const loop = () => {
       if (!active) return;
@@ -252,6 +284,18 @@ export async function startMicLevelMonitor(
         return Math.max(0.14, Math.min(1, avg));
       });
       onLevels(bars);
+      if (onVoiceActivity) {
+        // Energy-based VAD with hysteresis: bars floor at ~0.14 in silence,
+        // speech typically pushes the mean well above 0.4.
+        const level = bars.reduce((sum, v) => sum + v, 0) / Math.max(1, bars.length);
+        const next = voiceActive ? level > 0.24 : level > 0.38;
+        if (next !== voiceActive) {
+          voiceActive = next;
+          onVoiceActivity(voiceActive, level);
+        } else if (voiceActive) {
+          onVoiceActivity(true, level);
+        }
+      }
       rafId = window.requestAnimationFrame(loop);
     };
     loop();
@@ -385,6 +429,17 @@ function speakWithBrowserFallback(
   }
 }
 
+/** Split text into speakable sentences for chunked, low-latency TTS playback. */
+export function splitSentences(text: string): string[] {
+  // Protect decimals (3.12) so they don't read as sentence boundaries.
+  const protectedText = text.replace(/(\d)\.(\d)/g, "$1<DEC>$2");
+  const matches = protectedText.match(/[^.!?]+[.!?]+["')\]]*\s*|[^.!?]+$/g) || [];
+  const sentences = matches
+    .map((s) => s.trim().replace(/<DEC>/g, "."))
+    .filter(Boolean);
+  return sentences.length > 0 ? sentences : [text];
+}
+
 export function speakText(
   text: string,
   options: {
@@ -392,6 +447,7 @@ export function speakText(
     pitch?: number;
     voiceType?: string;
     language?: string;
+    strategy?: string;
     onStart?: () => void;
     onEnd?: () => void;
   } = {}
@@ -423,70 +479,113 @@ export function speakText(
   const preset = VOICE_PERSONA_PRESETS.find((p) => p.id === voiceType);
   const rate = options.rate ?? preset?.rate ?? 1.0;
   const pitch = options.pitch ?? preset?.pitch ?? 1.0;
-  const cacheKey = `${language}|${voiceType}|${rate.toFixed(2)}|${spokenText.slice(0, 320)}`;
-
-  const playDataUrl = async (dataUrl: string): Promise<boolean> => {
-    if (gen !== activeSpeechGeneration || typeof Audio === "undefined") return false;
-    try {
-      const audio = new Audio(dataUrl);
-      activeAudio = audio;
-      audio.onplay = () => {
-        if (gen === activeSpeechGeneration) options.onStart?.();
-      };
-      audio.onended = () => finishOnce();
-      audio.onerror = () => finishOnce();
-
-      const maxDurationMs = Math.max(4500, Math.min(32000, spokenText.length * 95));
-      activeSpeechTimer = window.setTimeout(finishOnce, maxDurationMs);
-      await audio.play();
-      return true;
-    } catch {
-      activeAudio = null;
-      return false;
-    }
+  let startedOnce = false;
+  const notifyStart = () => {
+    if (startedOnce || gen !== activeSpeechGeneration) return;
+    startedOnce = true;
+    options.onStart?.();
   };
 
-  // Signal immediate visual speaking state while fetching or playing cached neural audio
-  options.onStart?.();
-
-  const cachedUrl = neuralAudioCache.get(cacheKey);
-  if (cachedUrl) {
-    void playDataUrl(cachedUrl).then((ok) => {
-      if (!ok && gen === activeSpeechGeneration) {
-        speakWithBrowserFallback(spokenText, options, finishOnce);
+  /** Play one synthesized chunk; resolves true only when it played to the end. */
+  const playAudioDataUrl = (dataUrl: string, chunkText: string): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (gen !== activeSpeechGeneration || typeof Audio === "undefined") {
+        resolve(false);
+        return;
       }
+      const audio = new Audio(dataUrl);
+      activeAudio = audio;
+      let settled = false;
+      const settle = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (activeSpeechTimer) {
+          window.clearTimeout(activeSpeechTimer);
+          activeSpeechTimer = null;
+        }
+        if (activeAudio === audio) activeAudio = null;
+        resolve(ok && gen === activeSpeechGeneration);
+      };
+      audio.onplay = () => notifyStart();
+      audio.onended = () => settle(true);
+      audio.onerror = () => settle(false);
+      const maxDurationMs = Math.max(4000, Math.min(18000, chunkText.length * 120));
+      activeSpeechTimer = window.setTimeout(() => settle(false), maxDurationMs);
+      audio.play().catch(() => settle(false));
     });
-    return;
-  }
 
-  void apiClient
-    .synthesizeSpeech({
-      text: spokenText,
-      voiceType,
-      pitch,
-      rate,
-      language,
-    })
-    .then(async (res) => {
-      if (gen !== activeSpeechGeneration) return;
+  const speakChunkWithBrowser = (chunkText: string): Promise<void> =>
+    new Promise((resolve) => {
+      speakWithBrowserFallback(
+        chunkText,
+        { voiceType, language, rate, pitch },
+        () => resolve()
+      );
+    });
+
+  const fetchChunkAudio = async (chunkText: string): Promise<string | null> => {
+    const key = `${language}|${voiceType}|${rate.toFixed(2)}|${chunkText.slice(0, 320)}`;
+    const cached = neuralAudioCache.get(key);
+    if (cached) return cached;
+    try {
+      const res = await apiClient.synthesizeSpeech({
+        text: chunkText,
+        voiceType,
+        pitch,
+        rate,
+        language,
+      });
       const speech = res.data.speech;
       if (speech.strategy === "cloud_audio" && speech.audioBase64) {
         const mime = speech.mimeType || "audio/mpeg";
         const dataUrl = `data:${mime};base64,${speech.audioBase64}`;
-        neuralAudioCache.set(cacheKey, dataUrl);
+        neuralAudioCache.set(key, dataUrl);
         if (neuralAudioCache.size > MAX_NEURAL_CACHE) {
           const oldestKey = neuralAudioCache.keys().next().value;
           if (oldestKey) neuralAudioCache.delete(oldestKey);
         }
-        const played = await playDataUrl(dataUrl);
-        if (played) return;
+        return dataUrl;
       }
-      speakWithBrowserFallback(spokenText, options, finishOnce);
-    })
-    .catch(() => {
+    } catch {
+      // Fall through to browser voice for this chunk.
+    }
+    return null;
+  };
+
+  // Sentence-chunked playback: synthesize + play the first sentence right
+  // away while the next chunk is already being fetched, instead of waiting
+  // for the whole reply to synthesize. strategy:"local" skips the cloud
+  // synth entirely (honours the persisted TTS strategy setting).
+  const playChunks = async (): Promise<void> => {
+    const chunks = splitSentences(spokenText);
+    const useCloud = options.strategy !== "local";
+    let nextFetch: Promise<string | null> | null = useCloud
+      ? fetchChunkAudio(chunks[0])
+      : null;
+
+    for (let i = 0; i < chunks.length; i++) {
       if (gen !== activeSpeechGeneration) return;
-      speakWithBrowserFallback(spokenText, options, finishOnce);
-    });
+      const chunkText = chunks[i];
+      let played = false;
+      if (useCloud) {
+        const dataUrl = await nextFetch;
+        if (gen !== activeSpeechGeneration) return;
+        nextFetch = i + 1 < chunks.length ? fetchChunkAudio(chunks[i + 1]) : null;
+        if (dataUrl) {
+          played = await playAudioDataUrl(dataUrl, chunkText);
+        }
+      }
+      if (!played) {
+        if (gen !== activeSpeechGeneration) return;
+        await speakChunkWithBrowser(chunkText);
+      }
+    }
+    finishOnce();
+  };
+
+  // Signal immediate visual speaking state while the first chunk loads.
+  notifyStart();
+  void playChunks();
 }
 
 export function stopSpeaking(): void {

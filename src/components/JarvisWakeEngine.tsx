@@ -6,11 +6,15 @@ import { cleanFirstPersonAnswer } from "../lib/formatText";
 import {
   executeClientAction,
   finalizeAssistantExecution,
+  isTauriRuntime,
   resolveImmediateClientAction,
+  startAgentPolling,
 } from "../lib/localAgent";
 import { getSelectedOrbStyle, type OrbStyleOption } from "../lib/orbStyle";
+import { isDuplicateQuestion } from "../lib/questionDetection";
 import {
   extractWakeWordCommand,
+  isCurrentlySpeaking,
   isSpeechRecognitionSupported,
   speakText,
   startLocalVoiceRecognition,
@@ -19,6 +23,21 @@ import {
 } from "../lib/voice";
 import { useAppStore } from "../store/useAppStore";
 import type { Message } from "../types/api";
+
+/**
+ * Fully automatic capture: an utterance only generates an answer when it
+ * looks like an interviewer question. The candidate's own spoken answer
+ * (statements) therefore never overwrites the current response, and no
+ * manual "next question" unlock is ever needed.
+ */
+function looksLikeInterviewQuestion(text: string): boolean {
+  const t = text.trim().toLowerCase();
+  if (!t) return false;
+  if (t.includes("?")) return true;
+  return /^(who|what|why|how|when|where|which|whose|can you|could you|would you|will you|tell me|describe|explain|walk me|give me an example|share an example|talk about|and|so|then)\b/.test(
+    t
+  );
+}
 
 interface DocumentPictureInPicture {
   requestWindow: (options?: { width?: number; height?: number }) => Promise<Window>;
@@ -94,6 +113,7 @@ export function JarvisWakeEngine() {
     isListening?: boolean;
     question?: string;
     answer?: string;
+    analysis?: { category?: string; topic?: string; isFollowUp?: boolean } | null;
   }>({
     meetingId: "",
     meetingTitle: "",
@@ -108,8 +128,9 @@ export function JarvisWakeEngine() {
   const overlayGeneratingRef = useRef<boolean>(false);
   const overlayDebounceTimerRef = useRef<number | null>(null);
   const overlayCurrentQuestionRef = useRef<string>("");
+  const overlayLastGeneratedRef = useRef<string>("");
   const overlayCurrentAnswerRef = useRef<string>("");
-  const overlayAnswerLockedRef = useRef<boolean>(false);
+  const overlayPendingQuestionRef = useRef<string>("");
   const overlayRestartTimerRef = useRef<number | null>(null);
 
   const enabled = phase === "ready" && Boolean(voiceSettings?.wakeWordEnabled);
@@ -138,6 +159,16 @@ export function JarvisWakeEngine() {
       loadVoiceSettings();
     }
   }, [phase, voiceSettings, loadVoiceSettings]);
+
+  // Desktop device agent: autonomously claim + execute queued remote tasks
+  // targeted at this machine (no-op in the web runtime).
+  useEffect(() => {
+    if (phase !== "ready" || !currentDeviceId || !isTauriRuntime()) return;
+    const poller = startAgentPolling(currentDeviceId, {
+      onError: (message) => showToast("error", message),
+    });
+    return () => poller.stop();
+  }, [currentDeviceId, phase, showToast]);
 
   const triggerSpeechPulse = useCallback(() => {
     setSpeechDetected(true);
@@ -224,6 +255,7 @@ export function JarvisWakeEngine() {
       voiceType: voiceSettings?.voiceType || "female",
       pitch: voiceSettings?.ttsPitch,
       rate: voiceSettings?.ttsRate ?? 1.0,
+      strategy: voiceSettings?.ttsStrategy,
       onStart: () => {
         emitJarvisState("speaking");
         setIsSpeaking(true);
@@ -323,6 +355,7 @@ export function JarvisWakeEngine() {
           voiceType: voiceSettings?.voiceType || "female",
           pitch: voiceSettings?.ttsPitch,
           rate: voiceSettings?.ttsRate ?? 1.0,
+      strategy: voiceSettings?.ttsStrategy,
           onStart: () => {
             emitJarvisState("speaking");
             setIsSpeaking(true);
@@ -391,6 +424,10 @@ export function JarvisWakeEngine() {
     async (questionText: string) => {
       const cleanQ = questionText.trim();
       if (!cleanQ || overlayGeneratingRef.current) return;
+      // Same question again (often STT re-delivering interim/final text):
+      // never generate twice for one utterance.
+      if (isDuplicateQuestion(cleanQ, [overlayLastGeneratedRef.current])) return;
+      overlayLastGeneratedRef.current = cleanQ;
       overlayGeneratingRef.current = true;
 
       const doc = overlayWindowRef.current?.document;
@@ -433,8 +470,22 @@ export function JarvisWakeEngine() {
               speaker: "Interviewer",
               content: cleanQ,
             });
+            const segAnalysis = segRes.data.transcript?.aiAnalysis;
+            // Backend classified this as ordinary conversation (e.g. the
+            // candidate speaking their answer): keep the current answer
+            // on screen untouched and generate nothing.
+            if (segAnalysis && segAnalysis.isQuestion === false) {
+              return;
+            }
             if (segRes.data.transcript?.aiHint) {
               answerText = cleanFirstPersonAnswer(segRes.data.transcript.aiHint);
+            }
+            if (segAnalysis) {
+              meetingSyncRef.current.analysis = {
+                category: segAnalysis.category,
+                topic: segAnalysis.topic,
+                isFollowUp: segAnalysis.isFollowUp,
+              };
             }
           } catch {
             // Fall back below
@@ -464,7 +515,6 @@ export function JarvisWakeEngine() {
         }
 
         overlayCurrentAnswerRef.current = answerText;
-        overlayAnswerLockedRef.current = true;
         meetingSyncRef.current.answer = answerText;
         meetingSyncRef.current.question = cleanQ;
 
@@ -473,11 +523,11 @@ export function JarvisWakeEngine() {
           aEl.scrollTop = 0;
         }
         if (badgeEl) {
-          badgeEl.textContent = "🔒 ANSWER READY (LOCKED)";
+          badgeEl.textContent = "✓ ANSWER READY";
           badgeEl.style.color = "#10B981";
         }
         if (statusBadge) {
-          statusBadge.textContent = "🔒 ANSWER LOCKED";
+          statusBadge.textContent = "● ANSWER READY";
           statusBadge.style.color = "#10B981";
         }
 
@@ -489,6 +539,7 @@ export function JarvisWakeEngine() {
               isListening: overlayMicActiveRef.current,
               question: cleanQ,
               answer: answerText,
+              analysis: meetingSyncRef.current.analysis ?? undefined,
             },
           })
         );
@@ -503,6 +554,13 @@ export function JarvisWakeEngine() {
         }
       } finally {
         overlayGeneratingRef.current = false;
+        // A newer question arrived while generating — answer it now,
+        // automatically, with no button click.
+        const pendingQuestion = overlayPendingQuestionRef.current;
+        if (pendingQuestion) {
+          overlayPendingQuestionRef.current = "";
+          void generateOverlayAnswer(pendingQuestion);
+        }
       }
     },
     [currentDeviceId]
@@ -521,7 +579,6 @@ export function JarvisWakeEngine() {
 
     const doc = overlayWindowRef.current.document;
     const qEl = doc.getElementById("nohby-stealth-question");
-    const aEl = doc.getElementById("nohby-stealth-answer");
     const badgeEl = doc.getElementById("meeting-badge");
     const statusBadge = doc.getElementById("overlay-status-badge");
     const subEl = doc.getElementById("nohby-overlay-sub");
@@ -534,52 +591,35 @@ export function JarvisWakeEngine() {
         if (!clean) return;
 
         if (activeOverlayTabRef.current === "meeting") {
-          // If answer is locked, candidate is reading aloud: only check for explicit unlock phrases
-          if (overlayAnswerLockedRef.current) {
-            const low = clean.toLowerCase();
-            if (
-              low.includes("next question") ||
-              low.includes("new question") ||
-              low.includes("clear answer") ||
-              low.includes("clear question")
-            ) {
-              overlayAnswerLockedRef.current = false;
-              overlayCurrentQuestionRef.current = "";
-              overlayCurrentAnswerRef.current = "";
-              if (qEl) qEl.textContent = "Listening to interviewer / speaker... speak now";
-              if (aEl) aEl.textContent = "Your first-person response will generate automatically here.";
-              if (badgeEl) {
-                badgeEl.textContent = "● LISTENING FOR NEXT QUESTION";
-                badgeEl.style.color = "#10B981";
-              }
-              if (statusBadge) {
-                statusBadge.textContent = "● LIVE LISTENING";
-                statusBadge.style.color = "#10B981";
-              }
+          // Fully automatic: question-shaped speech is captured and answered
+          // without any button. Non-question speech (the candidate speaking)
+          // leaves the current question + answer untouched.
+          if (looksLikeInterviewQuestion(clean)) {
+            if (qEl) qEl.textContent = clean;
+            overlayCurrentQuestionRef.current = clean;
+            if (badgeEl && !overlayGeneratingRef.current) {
+              badgeEl.textContent = "● LISTENING (LIVE STT)";
+              badgeEl.style.color = "#00D4FF";
             }
-            // Candidate is reading the answer or speaking: DO NOT overwrite answer or question!
-            return;
-          }
+            if (statusBadge && !overlayGeneratingRef.current) {
+              statusBadge.textContent = "● LIVE LISTENING";
+              statusBadge.style.color = "#10B981";
+            }
 
-          if (qEl) qEl.textContent = clean;
-          overlayCurrentQuestionRef.current = clean;
-          if (badgeEl && !overlayGeneratingRef.current) {
-            badgeEl.textContent = "● LISTENING (LIVE STT)";
-            badgeEl.style.color = "#00D4FF";
-          }
-          if (statusBadge && !overlayGeneratingRef.current) {
-            statusBadge.textContent = "● LIVE LISTENING";
-            statusBadge.style.color = "#10B981";
-          }
-
-          if (overlayDebounceTimerRef.current) {
-            window.clearTimeout(overlayDebounceTimerRef.current);
-          }
-          const words = clean.split(/\s+/).length;
-          if (words >= 4 && !overlayGeneratingRef.current) {
-            overlayDebounceTimerRef.current = window.setTimeout(() => {
-              void generateOverlayAnswer(clean);
-            }, 1400);
+            if (overlayDebounceTimerRef.current) {
+              window.clearTimeout(overlayDebounceTimerRef.current);
+            }
+            const words = clean.split(/\s+/).length;
+            if (words >= 4) {
+              overlayDebounceTimerRef.current = window.setTimeout(() => {
+                if (overlayGeneratingRef.current) {
+                  // Answer generation is busy — queue the newest question.
+                  overlayPendingQuestionRef.current = clean;
+                  return;
+                }
+                void generateOverlayAnswer(clean);
+              }, 1400);
+            }
           }
         } else {
           if (subEl) subEl.textContent = clean;
@@ -595,37 +635,19 @@ export function JarvisWakeEngine() {
         if (!clean) return;
 
         if (activeOverlayTabRef.current === "meeting") {
-          // If answer is locked, do not trigger new answers while candidate is speaking
-          if (overlayAnswerLockedRef.current) {
-            const low = clean.toLowerCase();
-            if (
-              low.includes("next question") ||
-              low.includes("new question") ||
-              low.includes("clear answer") ||
-              low.includes("clear question")
-            ) {
-              overlayAnswerLockedRef.current = false;
-              overlayCurrentQuestionRef.current = "";
-              overlayCurrentAnswerRef.current = "";
-              if (qEl) qEl.textContent = "Listening to interviewer / speaker... speak now";
-              if (aEl) aEl.textContent = "Your first-person response will generate automatically here.";
-              if (badgeEl) {
-                badgeEl.textContent = "● LISTENING FOR NEXT QUESTION";
-                badgeEl.style.color = "#10B981";
-              }
-              if (statusBadge) {
-                statusBadge.textContent = "● LIVE LISTENING";
-                statusBadge.style.color = "#10B981";
+          // Automatic: every question-shaped final utterance generates a
+          // response immediately — no unlock click, ever.
+          if (looksLikeInterviewQuestion(clean)) {
+            if (qEl) qEl.textContent = clean;
+            overlayCurrentQuestionRef.current = clean;
+            const words = clean.split(/\s+/).length;
+            if (words >= 3) {
+              if (overlayGeneratingRef.current) {
+                overlayPendingQuestionRef.current = clean;
+              } else {
+                void generateOverlayAnswer(clean);
               }
             }
-            return;
-          }
-
-          if (qEl) qEl.textContent = clean;
-          overlayCurrentQuestionRef.current = clean;
-          const words = clean.split(/\s+/).length;
-          if (words >= 3) {
-            void generateOverlayAnswer(clean);
           }
         } else {
           const check = extractWakeWordCommand(clean, wakePhrase);
@@ -641,11 +663,24 @@ export function JarvisWakeEngine() {
       },
       onError: (err: string) => {
         if (!overlayWindowRef.current || overlayWindowRef.current.closed) return;
-        if (badgeEl) {
-          if (err === "not-allowed" || err === "service-not-allowed") {
-            badgeEl.textContent = "MIC PERMISSION REQUIRED";
-            badgeEl.style.color = "#EF4444";
-          }
+        // Show WHY nothing is being caught instead of leaving the static
+        // "LIVE LISTENING" badge up while recognition fails in a loop.
+        const labels: Record<string, string> = {
+          "not-allowed": "MIC PERMISSION REQUIRED",
+          "service-not-allowed": "MIC PERMISSION REQUIRED",
+          network: "SPEECH SERVICE UNREACHABLE — CHECK INTERNET / USE CHROME",
+          "audio-capture": "NO MICROPHONE FOUND",
+          "language-not-supported": "INPUT LANGUAGE NOT SUPPORTED — SET ENGLISH (US) IN SETTINGS",
+          "start-failed": "MIC BUSY — RETRYING…",
+        };
+        const label = labels[err];
+        if (label && badgeEl) {
+          badgeEl.textContent = label;
+          badgeEl.style.color = "#EF4444";
+        }
+        if (label && statusBadge) {
+          statusBadge.textContent = "⚠ " + label.split(" — ")[0];
+          statusBadge.style.color = "#EF4444";
         }
       },
       onEnd: () => {
@@ -703,6 +738,7 @@ export function JarvisWakeEngine() {
 
     // 2. Meeting Stealth Tab Elements
     const qEl = doc.getElementById("nohby-stealth-question");
+    const metaEl = doc.getElementById("nohby-stealth-meta");
     const aEl = doc.getElementById("nohby-stealth-answer");
     const badgeEl = doc.getElementById("meeting-badge");
     const statusBadge = doc.getElementById("overlay-status-badge");
@@ -714,6 +750,13 @@ export function JarvisWakeEngine() {
 
     if (qEl && activeQ) {
       qEl.textContent = activeQ;
+    }
+    if (metaEl) {
+      const an = m.analysis;
+      metaEl.textContent =
+        an && an.category && an.category !== "conversation"
+          ? `${an.category.replace(/_/g, " ")}${an.topic ? " · " + an.topic : ""}${an.isFollowUp ? " · follow-up" : ""}`
+          : "";
     }
     if (aEl && activeA) {
       aEl.textContent = activeA;
@@ -1176,6 +1219,7 @@ export function JarvisWakeEngine() {
             <span style="color: #64748B;">INTERVIEWER / SPEAKER</span>
           </div>
           <div class="q-text" id="nohby-stealth-question">${initialQ}</div>
+          <div id="nohby-stealth-meta" style="margin-top:4px;font-size:10px;color:#94A3B8;min-height:12px;"></div>
         </div>
         <div class="a-card">
           <div class="card-label">
@@ -1184,8 +1228,6 @@ export function JarvisWakeEngine() {
           </div>
           <div class="a-text" id="nohby-stealth-answer">${initialA}</div>
           <div class="meeting-actions">
-            <button id="btn-next-question" class="btn-action" style="border-color: rgba(16, 185, 129, 0.5); color: #10B981; font-weight: 700;">🔄 Next Question</button>
-            <button id="btn-whisper" class="btn-action">🔊 Whisper</button>
             <button id="btn-copy-answer" class="btn-action">📋 Copy</button>
             <button id="btn-toggle-mic" class="btn-action">🎙️ Pause Mic</button>
           </div>
@@ -1237,25 +1279,8 @@ export function JarvisWakeEngine() {
         setRoute("meetings");
       });
 
-      // Setup Whisper / Read Aloud
-      const whisperBtn = pipWin.document.getElementById("btn-whisper");
-      whisperBtn?.addEventListener("click", () => {
-        const text =
-          overlayCurrentAnswerRef.current ||
-          pipWin?.document.getElementById("nohby-stealth-answer")?.textContent;
-        if (text && !text.startsWith("Your first-person response")) {
-          if (whisperBtn) whisperBtn.textContent = "🔊 Whispering...";
-          speakText(text, {
-            language: lang,
-            voiceType: voiceSettings?.voiceType || "female",
-            pitch: voiceSettings?.ttsPitch,
-            rate: voiceSettings?.ttsRate ?? 1.0,
-            onEnd: () => {
-              if (whisperBtn) whisperBtn.textContent = "🔊 Whisper Answer";
-            },
-          });
-        }
-      });
+      // Meeting answers are text-only by design — no read-aloud in the
+      // meeting overlay (the general assistant voice remains unchanged).
 
       // Setup copy answer
       const copyBtn = pipWin.document.getElementById("btn-copy-answer");
@@ -1282,30 +1307,7 @@ export function JarvisWakeEngine() {
         }
       });
 
-      // Setup Next Question / Unlock
-      const nextBtn = pipWin.document.getElementById("btn-next-question");
-      nextBtn?.addEventListener("click", () => {
-        overlayAnswerLockedRef.current = false;
-        overlayCurrentQuestionRef.current = "";
-        overlayCurrentAnswerRef.current = "";
-        meetingSyncRef.current.question = "";
-        meetingSyncRef.current.answer = "";
-        const qEl = pipWin?.document.getElementById("nohby-stealth-question");
-        const aEl = pipWin?.document.getElementById("nohby-stealth-answer");
-        const badgeEl = pipWin?.document.getElementById("meeting-badge");
-        const statusBadge = pipWin?.document.getElementById("overlay-status-badge");
-        if (qEl) qEl.textContent = "Listening to interviewer / speaker... speak now";
-        if (aEl)
-          aEl.textContent = "Your first-person response will generate automatically here.";
-        if (badgeEl) {
-          badgeEl.textContent = "● LISTENING FOR NEXT QUESTION";
-          badgeEl.style.color = "#10B981";
-        }
-        if (statusBadge) {
-          statusBadge.textContent = "● LIVE LISTENING";
-          statusBadge.style.color = "#10B981";
-        }
-      });
+      // No "Next Question" unlock: capture and answers are fully automatic.
 
       // Setup mic toggle
       const micBtn = pipWin.document.getElementById("btn-toggle-mic");
@@ -1362,7 +1364,12 @@ export function JarvisWakeEngine() {
         window.dispatchEvent(new CustomEvent("nohby-manual-mic", { detail: { active: false } }));
       });
 
-      // Immediately launch live speech recognition loop for the overlay window
+      // Immediately launch live speech recognition loop for the overlay window.
+      // Chrome allows only one recognition session, so cancel the wake-word
+      // loop's session first — the manual-mic effect would do it a tick
+      // later, which used to make this start() collide and die silently.
+      handleRef.current?.cancel();
+      handleRef.current = null;
       startOverlayListeningLoop();
       syncOverlayDom();
 
@@ -1382,6 +1389,7 @@ export function JarvisWakeEngine() {
         isListening?: boolean;
         question?: string;
         answer?: string;
+        analysis?: { category?: string; topic?: string; isFollowUp?: boolean } | null;
         autoSwitchToMeeting?: boolean;
       }>).detail;
       if (!detail) return;
@@ -1390,6 +1398,7 @@ export function JarvisWakeEngine() {
         isListening: detail.isListening ?? meetingSyncRef.current.isListening,
         question: detail.question ?? meetingSyncRef.current.question,
         answer: detail.answer ?? meetingSyncRef.current.answer,
+        analysis: detail.analysis ?? meetingSyncRef.current.analysis,
       };
       if (detail.autoSwitchToMeeting || (detail.question && detail.question.length > 5)) {
         activeOverlayTabRef.current = "meeting";
@@ -1459,6 +1468,15 @@ export function JarvisWakeEngine() {
       handleRef.current = startLocalVoiceRecognition({
         language: lang,
         onInterim: (text: string) => {
+          // Barge-in: hearing the user talk while the assistant is speaking
+          // interrupts playback and reopens the follow-up window.
+          if (text.trim() && isCurrentlySpeaking()) {
+            stopSpeaking();
+            setIsSpeaking(false);
+            busyRef.current = false;
+            emitJarvisState("awake");
+            scheduleAwakeWindow(20000);
+          }
           if (busyRef.current) return;
           if (text.trim()) {
             triggerSpeechPulse();
@@ -1489,6 +1507,13 @@ export function JarvisWakeEngine() {
           }
         },
         onFinal: (fullText: string) => {
+          if (fullText.trim() && isCurrentlySpeaking()) {
+            stopSpeaking();
+            setIsSpeaking(false);
+            busyRef.current = false;
+            emitJarvisState("awake");
+            scheduleAwakeWindow(20000);
+          }
           if (interimCommitTimerRef.current) {
             window.clearTimeout(interimCommitTimerRef.current);
             interimCommitTimerRef.current = null;
@@ -1536,6 +1561,7 @@ export function JarvisWakeEngine() {
     handleUtteranceChunk,
     lang,
     manualMicActive,
+    scheduleAwakeWindow,
     showToast,
     triggerSpeechPulse,
     updateVoiceSettings,

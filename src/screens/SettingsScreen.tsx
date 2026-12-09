@@ -18,6 +18,7 @@ import {
   Volume2,
 } from "lucide-react";
 
+import { VoiceDiagnostics } from "../components/VoiceDiagnostics";
 import { ApiError, apiClient } from "../lib/api";
 import {
   ORB_STYLE_OPTIONS,
@@ -103,6 +104,19 @@ export function SettingsScreen() {
   const [aiConnected, setAiConnected] = useState(false);
   const [aiMaskedKey, setAiMaskedKey] = useState("");
   const [savingAi, setSavingAi] = useState(false);
+  const [testingAi, setTestingAi] = useState(false);
+  const [aiTestMessage, setAiTestMessage] = useState<string | null>(null);
+  const [aiTestOk, setAiTestOk] = useState<boolean | null>(null);
+
+  // Company knowledge (founder brain) state
+  const [companyName, setCompanyName] = useState("Nohby Technologies Limited");
+  const [founderName, setFounderName] = useState("Suleiman Yahaya Garo");
+  const [founderAlias, setFounderAlias] = useState("Garogenius");
+  const [founderTitle, setFounderTitle] = useState(
+    "Senior Software Engineer, Technology Lead and Project Architect"
+  );
+  const [companyProductsText, setCompanyProductsText] = useState("");
+  const [savingCompany, setSavingCompany] = useState(false);
 
   const [name, setName] = useState(user?.name || "");
   const [displayName, setDisplayName] = useState(user?.profile?.displayName || "");
@@ -184,6 +198,19 @@ export function SettingsScreen() {
         setAiMaskedKey(cfg.maskedKey);
       })
       .catch(() => null);
+    apiClient
+      .getCompanyKnowledge()
+      .then((res) => {
+        const ck = res.data.companyKnowledge;
+        setCompanyName(ck.companyName);
+        setFounderName(ck.founderName);
+        setFounderAlias(ck.founderAlias);
+        setFounderTitle(ck.founderTitle);
+        setCompanyProductsText(
+          ck.products.map((p) => `${p.name} | ${p.purpose || ""}`).join("\n")
+        );
+      })
+      .catch(() => null);
   }, [voiceSettings, loadVoiceSettings]);
 
   const handleSaveAiConfig = async (e: React.FormEvent) => {
@@ -212,6 +239,65 @@ export function SettingsScreen() {
       showToast("error", err instanceof ApiError ? err.message : "Failed to save AI config.");
     } finally {
       setSavingAi(false);
+    }
+  };
+
+  const handleTestAiConnection = async () => {
+    setTestingAi(true);
+    setAiTestMessage(null);
+    setAiTestOk(null);
+    try {
+      const res = await apiClient.testAiConnection({
+        provider: aiProvider,
+        model: aiModel.trim(),
+        baseUrl: aiBaseUrl.trim(),
+        apiKey: aiApiKey.trim() || undefined,
+      });
+      setAiTestOk(res.data.connected);
+      setAiTestMessage(
+        `${res.data.message} (${res.data.provider} · ${res.data.latencyMs} ms)`
+      );
+      if (res.data.connected) setAiConnected(true);
+    } catch (err) {
+      setAiTestOk(false);
+      setAiTestMessage(
+        err instanceof ApiError ? err.message : "Could not reach the AI provider test endpoint."
+      );
+    } finally {
+      setTestingAi(false);
+    }
+  };
+
+  const handleSaveCompanyKnowledge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingCompany(true);
+    try {
+      const products = companyProductsText
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const [namePart, purposePart] = line.split("|");
+          return {
+            name: (namePart || "").trim(),
+            purpose: (purposePart || "").trim(),
+            technologies: [],
+            status: "",
+          };
+        })
+        .filter((p) => p.name);
+      await apiClient.updateCompanyKnowledge({
+        companyName: companyName.trim(),
+        founderName: founderName.trim(),
+        founderAlias: founderAlias.trim(),
+        founderTitle: founderTitle.trim(),
+        products,
+      });
+      showToast("success", "Company knowledge updated — the assistant will use it immediately.");
+    } catch (err) {
+      showToast("error", err instanceof ApiError ? err.message : "Failed to save company knowledge.");
+    } finally {
+      setSavingCompany(false);
     }
   };
 
@@ -295,6 +381,7 @@ export function SettingsScreen() {
       pitch: overridePersona ? preset?.pitch : ttsPitch,
       rate: overridePersona ? preset?.rate : ttsRate,
       language: inputLanguage,
+      strategy: ttsStrategy,
       onStart: () => setIsSpeaking(true),
       onEnd: () => setIsSpeaking(false),
     });
@@ -606,15 +693,35 @@ export function SettingsScreen() {
             <p className="text-[11px] text-zinc-400">
               Keys are securely stored on your account profile and never exposed to clients.
             </p>
-            <button
-              type="submit"
-              disabled={savingAi}
-              className="btn-ivory inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-xs"
-            >
-              {savingAi ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-              Save Engine
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={testingAi}
+                onClick={() => void handleTestAiConnection()}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-200 px-3.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-50 disabled:opacity-50 dark:border-white/10 dark:text-zinc-300 dark:hover:bg-white/5"
+              >
+                {testingAi ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                Test Connection
+              </button>
+              <button
+                type="submit"
+                disabled={savingAi}
+                className="btn-ivory inline-flex h-8 items-center gap-1.5 rounded-lg px-3.5 text-xs"
+              >
+                {savingAi ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                Save Engine
+              </button>
+            </div>
           </div>
+          {aiTestMessage && (
+            <p
+              className={`text-[11px] leading-relaxed ${
+                aiTestOk ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"
+              }`}
+            >
+              {aiTestMessage}
+            </p>
+          )}
         </form>
       </section>
 
@@ -823,6 +930,72 @@ export function SettingsScreen() {
             >
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
               Save Voice Preferences
+            </button>
+          </div>
+        </form>
+
+        <div className="mt-4">
+          <VoiceDiagnostics language={inputLanguage} />
+        </div>
+      </section>
+
+      {/* 4b. Company Knowledge — founder brain (editable, no code changes needed) */}
+      <section className="rounded-2xl border border-zinc-200/80 bg-white p-5 shadow-xs dark:border-white/[0.08] dark:bg-[#101624]">
+        <div className="flex items-center gap-3 border-b border-zinc-100 pb-4 dark:border-white/[0.06]">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400">
+            <Cpu className="h-5 w-5" />
+          </div>
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-900 dark:text-white">
+              Company Knowledge — Founder Profile
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              Used by interview answers and general chat (e.g. “Who founded Nohby?”). Update it here as Nohby grows — no code changes needed.
+            </p>
+          </div>
+        </div>
+        <form onSubmit={handleSaveCompanyKnowledge} className="mt-4 space-y-3">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">Company</label>
+              <input value={companyName} onChange={(e) => setCompanyName(e.target.value)} className="studio-input h-9 w-full rounded-lg px-3 text-xs" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">Founder</label>
+              <input value={founderName} onChange={(e) => setFounderName(e.target.value)} className="studio-input h-9 w-full rounded-lg px-3 text-xs" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">Professional alias</label>
+              <input value={founderAlias} onChange={(e) => setFounderAlias(e.target.value)} className="studio-input h-9 w-full rounded-lg px-3 text-xs" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">Title</label>
+              <input value={founderTitle} onChange={(e) => setFounderTitle(e.target.value)} className="studio-input h-9 w-full rounded-lg px-3 text-xs" />
+            </div>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+              Products &amp; projects (one per line: Name | purpose)
+            </label>
+            <textarea
+              value={companyProductsText}
+              onChange={(e) => setCompanyProductsText(e.target.value)}
+              rows={4}
+              placeholder={"SKUPAY | Educational payment systems\nNexCheck | Identity verification"}
+              className="studio-input w-full rounded-lg px-3 py-2 font-mono text-xs"
+            />
+            <p className="mt-1 text-[10px] text-zinc-400">
+              Only write purposes you can verify — the assistant will not invent history, awards or metrics beyond what is recorded here and in your experience profile.
+            </p>
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={savingCompany}
+              className="btn-ivory inline-flex h-9 items-center gap-2 rounded-lg px-4 text-xs font-semibold"
+            >
+              {savingCompany ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+              Save Company Knowledge
             </button>
           </div>
         </form>

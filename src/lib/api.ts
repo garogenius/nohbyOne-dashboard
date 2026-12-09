@@ -16,6 +16,11 @@ import type {
   IntegrationProviderSpec,
   InterpretationResult,
   KnowledgeSearchMatch,
+  AiTestResult,
+  CompanyKnowledge,
+  CompanyProduct,
+  InterviewCoachConfig,
+  MeetingAnalytics,
   MeetingItem,
   MeetingTranscriptItem,
   MemoryItem,
@@ -111,9 +116,21 @@ async function attemptTokenRefresh(): Promise<boolean> {
 
 async function request<T>(
   path: string,
-  options: RequestInit & { auth?: boolean; root?: boolean; _retried?: boolean } = {}
+  options: RequestInit & {
+    auth?: boolean;
+    root?: boolean;
+    _retried?: boolean;
+    timeoutMs?: number;
+  } = {}
 ): Promise<ApiSuccessResponse<T>> {
-  const { auth = true, root = false, _retried = false, headers, ...rest } = options;
+  const {
+    auth = true,
+    root = false,
+    _retried = false,
+    timeoutMs,
+    headers,
+    ...rest
+  } = options;
   const url = `${root ? ROOT_BASE_URL : API_BASE_URL}${path}`;
 
   const reqHeaders: Record<string, string> = {
@@ -129,14 +146,23 @@ async function request<T>(
   }
 
   let response: Response;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let signal = rest.signal;
+  if (timeoutMs && !signal) {
+    const controller = new AbortController();
+    signal = controller.signal;
+    timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  }
   try {
-    response = await fetch(url, { ...rest, headers: reqHeaders });
+    response = await fetch(url, { ...rest, headers: reqHeaders, signal });
   } catch {
     throw new ApiError(
       "Unable to reach Nohby ONE backend service.",
       "PROVIDER_UNAVAILABLE",
       0
     );
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
 
   if (response.status === 401 && auth && !_retried) {
@@ -173,7 +199,12 @@ async function request<T>(
 
 export const apiClient = {
   health(): Promise<ApiSuccessResponse<HealthData>> {
-    return request<HealthData>("/health", { method: "GET", auth: false, root: true });
+    return request<HealthData>("/health", {
+      method: "GET",
+      auth: false,
+      root: true,
+      timeoutMs: 10_000,
+    });
   },
 
   register(payload: { name: string; email: string; password: string }) {
@@ -209,6 +240,7 @@ export const apiClient = {
     timezone?: string;
     locale?: string;
     preferredLanguage?: string;
+    professionalProfile?: Record<string, unknown>;
   }) {
     return request<{ user: User }>("/auth/me", {
       method: "PATCH",
@@ -258,7 +290,21 @@ export const apiClient = {
     });
   },
 
-  deviceHeartbeat(deviceId: string, payload: { appVersion?: string } = {}) {
+  /** Emergency control: revoke every registered device and all its sessions. */
+  revokeAllDevices() {
+    return request<{ revokedDevices: number; revokedSessions: number }>(
+      "/devices/revoke-all",
+      {
+        method: "POST",
+        body: JSON.stringify({ confirm: true }),
+      }
+    );
+  },
+
+  deviceHeartbeat(
+    deviceId: string,
+    payload: { appVersion?: string; batteryLevel?: number; powerStatus?: string } = {}
+  ) {
     return request<{ device: Device }>(`/devices/${deviceId}/heartbeat`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -438,6 +484,10 @@ export const apiClient = {
 
   executeTaskNow(taskId: string) {
     return request<{ task: Task }>(`/tasks/${taskId}/execute`, { method: "POST" });
+  },
+
+  retryTask(taskId: string) {
+    return request<{ task: Task }>(`/tasks/${taskId}/retry`, { method: "POST" });
   },
 
   updateTask(
@@ -760,10 +810,37 @@ export const apiClient = {
     meetingId: string,
     payload: { speaker?: string; content: string }
   ) {
-    return request<{ transcript: MeetingTranscriptItem }>(`/meetings/${meetingId}/transcript`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+    return request<{ transcript: MeetingTranscriptItem; duplicate?: boolean }>(
+      `/meetings/${meetingId}/transcript`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  regenerateMeetingTranscript(
+    meetingId: string,
+    segmentId: string,
+    style: "shorter" | "detailed" | "regenerate"
+  ) {
+    return request<{ transcript: MeetingTranscriptItem }>(
+      `/meetings/${meetingId}/transcript/${segmentId}/regenerate`,
+      {
+        method: "POST",
+        body: JSON.stringify({ style }),
+      }
+    );
+  },
+
+  /** Persist interview-coach preferences inside professionalProfile (merged server-side profile is replaced wholesale, so re-send the merged object). */
+  async updateInterviewCoachConfig(config: InterviewCoachConfig) {
+    const me = await apiClient.getMe();
+    const professionalProfile = {
+      ...((me.data.user.profile?.professionalProfile as Record<string, unknown>) || {}),
+      interviewCoach: config,
+    };
+    return apiClient.updateMe({ professionalProfile });
   },
 
   stopMeeting(meetingId: string) {
@@ -834,7 +911,16 @@ export const apiClient = {
   },
 
   createMemory(payload: {
-    category: "preference" | "project" | "fact" | "contact" | "workflow";
+    category:
+      | "preference"
+      | "project"
+      | "fact"
+      | "contact"
+      | "workflow"
+      | "personal"
+      | "professional"
+      | "task"
+      | "conversation";
     title: string;
     content: string;
     tags?: string[];
@@ -848,7 +934,16 @@ export const apiClient = {
   updateMemory(
     memoryId: string,
     payload: {
-      category?: "preference" | "project" | "fact" | "contact" | "workflow";
+      category?:
+        | "preference"
+        | "project"
+        | "fact"
+        | "contact"
+        | "workflow"
+        | "personal"
+        | "professional"
+        | "task"
+        | "conversation";
       title?: string;
       content?: string;
       tags?: string[];
@@ -904,6 +999,41 @@ export const apiClient = {
       };
     }>("/ai/config", {
       method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  testAiConnection(payload: {
+    provider?: string;
+    model?: string;
+    baseUrl?: string;
+    apiKey?: string;
+  }) {
+    return request<AiTestResult>("/ai/test-connection", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getMeetingAnalytics(days = 30) {
+    return request<MeetingAnalytics>(`/meetings/analytics?days=${days}`, { method: "GET" });
+  },
+
+  getCompanyKnowledge() {
+    return request<{ companyKnowledge: CompanyKnowledge }>("/meetings/company-knowledge", {
+      method: "GET",
+    });
+  },
+
+  updateCompanyKnowledge(payload: {
+    companyName?: string;
+    founderName?: string;
+    founderAlias?: string;
+    founderTitle?: string;
+    products?: CompanyProduct[];
+  }) {
+    return request<{ companyKnowledge: CompanyKnowledge }>("/meetings/company-knowledge", {
+      method: "POST",
       body: JSON.stringify(payload),
     });
   },

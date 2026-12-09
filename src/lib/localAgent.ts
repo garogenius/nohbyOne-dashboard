@@ -11,7 +11,7 @@ export interface LocalStepOutput {
   evidence: Record<string, unknown>;
 }
 
-function isTauriRuntime(): boolean {
+export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI__?.core?.invoke);
 }
 
@@ -357,11 +357,10 @@ async function runStepLocally(
 ): Promise<LocalStepOutput> {
   const fullTool = `${step.toolName}.${step.action}`;
 
-  if (
-    !options.skipBrowserPopup &&
-    typeof window !== "undefined" &&
-    window.__TAURI__?.core?.invoke
-  ) {
+  // In the desktop app every step goes through the native agent — the
+  // skipBrowserPopup option only suppresses web popup windows, it must
+  // never downgrade a desktop step to the fake-verified web stub below.
+  if (typeof window !== "undefined" && window.__TAURI__?.core?.invoke) {
     const result = await window.__TAURI__.core.invoke<LocalStepOutput>("execute_local_step", {
       toolName: step.toolName,
       action: step.action,
@@ -430,19 +429,18 @@ async function runStepLocally(
     };
   }
 
-  const desc =
-    typeof step.inputData.description === "string" && step.inputData.description.trim()
-      ? step.inputData.description.trim()
-      : `Executed ${fullTool} locally.`;
-
+  // Web runtime cannot actually perform desktop/file/device actions.
+  // Report that honestly (the caller fails the step) instead of claiming
+  // a verified execution that never happened.
   return {
     toolName: step.toolName,
     action: step.action,
-    runtime: isTauriRuntime() ? "tauri_desktop_agent" : "web_agent",
-    verified: true,
-    summary: desc,
+    runtime: "web_agent",
+    verified: false,
+    summary: `Cannot execute ${fullTool} in the web runtime — open the Nohby ONE desktop app on the target device to run it.`,
     evidence: {
       tool: fullTool,
+      unsupportedInRuntime: "web",
       executedAt: nowIso,
     },
   };
@@ -462,7 +460,7 @@ export async function executeTaskLocally(
     deviceId,
     agentVersion: "0.5.0",
     capabilities: isTauriRuntime()
-      ? ["local_agent", "browser_automation", "file_access", "voice"]
+      ? ["local_agent", "browser_automation", "file_access", "desktop_control", "device_alerts", "voice"]
       : ["local_agent", "browser_automation", "voice"],
   });
 
@@ -491,6 +489,21 @@ export async function executeTaskLocally(
       onProgress?.(activeTask);
 
       const output = await runStepLocally(step, activeTask.instruction, options);
+      if (!output.verified) {
+        await apiClient.reportAgentStepEvent(activeTask.id, {
+          deviceId,
+          stepId: step.id,
+          eventType: "task.step.failed",
+          message: output.summary,
+          outputData: {
+            summary: output.summary,
+            runtime: output.runtime,
+            verified: false,
+            evidence: output.evidence,
+          },
+        });
+        throw new Error(output.summary);
+      }
       stepResults.push({
         stepId: step.id,
         sequenceNumber: step.sequenceNumber,
@@ -551,4 +564,62 @@ export async function executeTaskLocally(
     }
     throw err;
   }
+}
+
+/**
+ * Autonomous device-agent polling (desktop app only): heartbeat + claim and
+ * execute queued tasks targeted at this device (or untargeted cloud tasks).
+ * Runs one execution at a time; tasks the user creates from their phone or
+ * another device appear here without anyone clicking "Run on this device".
+ */
+export function startAgentPolling(
+  deviceId: string,
+  options: {
+    intervalMs?: number;
+    onTask?: (task: Task) => void;
+    onError?: (message: string) => void;
+  } = {}
+): { stop: () => void } {
+  if (!deviceId || !isTauriRuntime()) {
+    return { stop: () => {} };
+  }
+
+  const intervalMs = options.intervalMs ?? 8000;
+  let stopped = false;
+  let inFlight = false;
+
+  const tick = async () => {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    try {
+      await apiClient
+        .agentHeartbeat({ deviceId, status: "idle" })
+        .catch(() => null);
+      const next = await apiClient.getNextAgentTask(deviceId).catch(() => null);
+      const task = next?.data.task;
+      if (task && !stopped) {
+        options.onTask?.(task);
+        await executeTaskLocally(task, deviceId, options.onTask).catch((err) => {
+          options.onError?.(
+            err instanceof Error ? err.message : "Background task execution failed."
+          );
+        });
+      }
+    } catch {
+      // Polling is best-effort; the next tick retries.
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  const timer = window.setInterval(() => void tick(), intervalMs);
+  const kickoff = window.setTimeout(() => void tick(), 1500);
+
+  return {
+    stop: () => {
+      stopped = true;
+      window.clearInterval(timer);
+      window.clearTimeout(kickoff);
+    },
+  };
 }

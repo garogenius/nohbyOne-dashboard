@@ -61,6 +61,11 @@ export interface Device {
   appVersion: string;
   capabilities: string[];
   status: "active" | "revoked" | string;
+  isOnline?: boolean;
+  batteryLevel?: number | null;
+  powerStatus?: string | null;
+  agentStatus?: string | null;
+  pendingTaskCount?: number;
   lastSeenAt: string | null;
   createdAt: string;
   revokedAt: string | null;
@@ -347,11 +352,46 @@ export interface IntegrationItem {
   disconnectedAt: string | null;
 }
 
+export interface InterviewFollowUp {
+  question: string;
+  suggestedResponse: string;
+}
+
+export interface InterviewSupportingExperience {
+  organization: string;
+  projects: string[];
+  responsibilities: string[];
+  technologies: string[];
+}
+
+export interface InterviewAnalysis {
+  isQuestion: boolean;
+  isFollowUp: boolean;
+  category: string;
+  intent: string;
+  topic: string;
+  multiPart?: boolean;
+  parts?: string[];
+  suggestedAnswer: string;
+  detailedExplanation: string;
+  supportingExperience: InterviewSupportingExperience[];
+  possibleFollowUps: InterviewFollowUp[];
+  uncertain?: boolean;
+  source?: string;
+}
+
+export interface InterviewCoachConfig {
+  personality: "natural" | "confident" | "technical" | "concise" | "senior" | string;
+  complexity: "junior" | "mid" | "senior" | "lead" | string;
+  answerLength: "auto" | "shorter" | "detailed" | string;
+}
+
 export interface MeetingTranscriptItem {
   id: string;
   speaker: string;
   content: string;
   aiHint: string | null;
+  aiAnalysis?: InterviewAnalysis | null;
   createdAt: string;
 }
 
@@ -373,10 +413,81 @@ export interface MeetingItem {
   transcripts?: MeetingTranscriptItem[];
 }
 
+export interface CompanyProduct {
+  name: string;
+  purpose: string;
+  technologies: string[];
+  status: string;
+}
+
+export interface CompanyKnowledge {
+  companyName: string;
+  founderName: string;
+  founderAlias: string;
+  founderTitle: string;
+  products: CompanyProduct[];
+}
+
+export interface MeetingAnalytics {
+  rangeDays: number;
+  generatedAt: string;
+  assessmentBasis: string;
+  measured: {
+    sessions: number;
+    totalSegments: number;
+    questions: number;
+    conversations: number;
+    followUps: number;
+    followUpRate: number;
+    uncertainCaptures: number;
+    avgAnswerLengthChars: number;
+  };
+  categories: Array<{ category: string; count: number }>;
+  topics: Array<{ topic: string; count: number }>;
+  weeklyTrend: Array<{ period: string; sessions: number; questions: number }>;
+  monthlyTrend: Array<{ period: string; sessions: number; questions: number }>;
+  weakAreas: Array<{
+    area: string;
+    kind: string;
+    uncertainCaptures: number;
+    questionCount: number;
+    signal: string;
+  }>;
+  recommendations: Array<{ source: string; text: string }>;
+  sessions: Array<{
+    id: string;
+    title: string;
+    startedAt: string;
+    status: string;
+    questionCount: number;
+    categories: Record<string, number>;
+  }>;
+}
+
+export interface AiTestResult {
+  connected: boolean;
+  provider: string;
+  model: string;
+  baseUrl: string;
+  latencyMs: number;
+  httpStatus: number | null;
+  message: string;
+}
+
 export interface MemoryItem {
   id: string;
   userId: string;
-  category: "preference" | "project" | "fact" | "contact" | "workflow" | string;
+  category:
+    | "preference"
+    | "project"
+    | "fact"
+    | "contact"
+    | "workflow"
+    | "personal"
+    | "professional"
+    | "task"
+    | "conversation"
+    | string;
   title: string;
   content: string;
   tags: string[];

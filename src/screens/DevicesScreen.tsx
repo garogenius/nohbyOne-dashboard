@@ -71,6 +71,26 @@ function getNodeRole(platform: string): string {
   return "Hardware Node";
 }
 
+function formatLastSeen(iso: string | null): string {
+  if (!iso) return "never";
+  const diffMs = Date.now() - new Date(iso).getTime();
+  if (Number.isNaN(diffMs) || diffMs < 0) return "just now";
+  const seconds = Math.floor(diffMs / 1000);
+  if (seconds < 60) return "just now";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+function deviceIsOnline(device: Device): boolean {
+  if (device.status !== "active") return false;
+  if (typeof device.isOnline === "boolean") return device.isOnline;
+  if (!device.lastSeenAt) return false;
+  return Date.now() - new Date(device.lastSeenAt).getTime() <= 90_000;
+}
+
 export function DevicesScreen() {
   const {
     devices,
@@ -82,10 +102,13 @@ export function DevicesScreen() {
     sendHeartbeat,
     renameDevice,
     revokeDevice,
+    logout,
     showToast,
   } = useAppStore();
 
   const [pendingRevoke, setPendingRevoke] = useState<Device | null>(null);
+  const [confirmRevokeAll, setConfirmRevokeAll] = useState(false);
+  const [revokingAll, setRevokingAll] = useState(false);
   const [pingMap, setPingMap] = useState<Record<string, number>>({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -116,6 +139,23 @@ export function DevicesScreen() {
     if (!pendingRevoke) return;
     await revokeDevice(pendingRevoke.id);
     setPendingRevoke(null);
+  };
+
+  const handleRevokeAll = async () => {
+    setRevokingAll(true);
+    try {
+      const res = await apiClient.revokeAllDevices();
+      showToast(
+        "success",
+        `Revoked ${res.data.revokedDevices} device(s) and ${res.data.revokedSessions} session(s). Re-register devices to reconnect.`
+      );
+      setConfirmRevokeAll(false);
+      await logout();
+    } catch (err) {
+      showToast("error", err instanceof ApiError ? err.message : "Could not revoke all devices.");
+    } finally {
+      setRevokingAll(false);
+    }
   };
 
   const handlePing = async (deviceId: string) => {
@@ -208,6 +248,16 @@ export function DevicesScreen() {
           >
             <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
             Refresh
+          </button>
+          <button
+            type="button"
+            disabled={busy || devices.filter((d) => d.status === "active").length === 0}
+            onClick={() => setConfirmRevokeAll(true)}
+            title="Emergency control: revoke every registered device and all sessions"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 text-xs font-medium text-rose-400 transition hover:bg-rose-500/20 disabled:opacity-40"
+          >
+            <ShieldCheck className="h-3.5 w-3.5" />
+            Revoke All Devices
           </button>
           <button
             type="button"
@@ -323,7 +373,8 @@ export function DevicesScreen() {
         <div className="grid gap-3.5 sm:grid-cols-2">
           {devices.map((device) => {
             const isCurrent = device.id === currentDeviceId;
-            const isOnline = device.status === "active";
+            const isRevoked = device.status !== "active";
+            const isOnline = deviceIsOnline(device);
             const measuredPing = pingMap[device.id];
             const isRenaming = renamingId === device.id;
 
@@ -341,15 +392,15 @@ export function DevicesScreen() {
                   <div className="flex items-center gap-1.5">
                     <span
                       className={`inline-flex items-center gap-1.5 font-medium ${
-                        isOnline ? "text-emerald-400" : "text-amber-400"
+                        isRevoked ? "text-amber-400" : isOnline ? "text-emerald-400" : "text-zinc-400"
                       }`}
                     >
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
-                          isOnline ? "bg-emerald-400" : "bg-amber-400"
+                          isRevoked ? "bg-amber-400" : isOnline ? "bg-emerald-400" : "bg-zinc-500"
                         }`}
                       />
-                      {isOnline ? "Registered & Connected" : "Revoked"}
+                      {isRevoked ? "Revoked" : isOnline ? "Online" : "Offline"}
                     </span>
                     <button
                       type="button"
@@ -362,7 +413,7 @@ export function DevicesScreen() {
                     >
                       <Pencil className="h-3 w-3" />
                     </button>
-                    {isOnline && (
+                    {!isRevoked && (
                       <button
                         type="button"
                         onClick={() => setPendingRevoke(device)}
@@ -412,6 +463,24 @@ export function DevicesScreen() {
                 <p className="mt-0.5 font-mono text-[11px] text-zinc-500">
                   {measuredPing ? `Ping: ${measuredPing}ms` : `${device.platform} · v${device.appVersion}`}
                 </p>
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  Last active {formatLastSeen(device.lastSeenAt)}
+                  {typeof device.batteryLevel === "number" &&
+                    ` · Battery ${device.batteryLevel}%${device.powerStatus ? ` (${device.powerStatus})` : ""}`}
+                  {device.agentStatus && ` · Agent ${device.agentStatus}`}
+                </p>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {(device.pendingTaskCount ?? 0) > 0 && (
+                    <span className="rounded-full border border-sky-400/30 bg-sky-400/10 px-2 py-0.5 text-[10px] font-medium text-sky-300">
+                      {device.pendingTaskCount} pending command{(device.pendingTaskCount ?? 0) === 1 ? "" : "s"}
+                    </span>
+                  )}
+                  {isCurrent && (
+                    <span className="rounded-full border border-[#00D4FF]/30 bg-[#00D4FF]/10 px-2 py-0.5 text-[10px] font-medium text-[#00D4FF]">
+                      This device
+                    </span>
+                  )}
+                </div>
 
                 <button
                   type="button"
@@ -423,7 +492,7 @@ export function DevicesScreen() {
                       : "border-white/[0.08] bg-[#161E30] text-zinc-200 hover:border-[#00D4FF]/40 hover:text-white"
                   } disabled:opacity-40`}
                 >
-                  {isCurrent ? "Active Connected Device (Ping Heartbeat)" : "Handoff Session Here"}
+                  {isCurrent ? "Active Connected Device (Ping Heartbeat)" : "Ping Device"}
                 </button>
               </div>
             );
@@ -444,6 +513,17 @@ export function DevicesScreen() {
         busy={busy}
         onConfirm={handleConfirmRevoke}
         onCancel={() => setPendingRevoke(null)}
+      />
+
+      <ConfirmationDialog
+        open={confirmRevokeAll}
+        title="Revoke ALL devices?"
+        description="This emergency control immediately revokes every registered device and terminates all sessions on every device, including this one. You will need to sign in and re-register devices afterwards."
+        confirmLabel="Revoke All Devices"
+        destructive
+        busy={revokingAll}
+        onConfirm={handleRevokeAll}
+        onCancel={() => setConfirmRevokeAll(false)}
       />
     </div>
   );

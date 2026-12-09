@@ -18,8 +18,28 @@ import { ApiError, apiClient } from "../lib/api";
 import { useAppStore } from "../store/useAppStore";
 import type { MemoryItem } from "../types/api";
 
-const CATEGORIES = ["all", "project", "preference", "fact", "contact", "workflow"] as const;
-type MemoryCategory = "project" | "preference" | "fact" | "contact" | "workflow";
+const CATEGORIES = [
+  "all",
+  "personal",
+  "professional",
+  "project",
+  "preference",
+  "fact",
+  "contact",
+  "workflow",
+  "task",
+  "conversation",
+] as const;
+type MemoryCategory =
+  | "project"
+  | "preference"
+  | "fact"
+  | "contact"
+  | "workflow"
+  | "personal"
+  | "professional"
+  | "task"
+  | "conversation";
 
 export function MemoryScreen() {
   const { user, showToast } = useAppStore();
@@ -239,10 +259,14 @@ export function MemoryScreen() {
             className="studio-input h-9 rounded-lg px-3 text-xs sm:col-span-3"
           >
             <option value="project">Project</option>
+            <option value="professional">Professional</option>
+            <option value="personal">Personal</option>
             <option value="preference">Preference</option>
             <option value="fact">Fact / Skill</option>
             <option value="contact">Contact</option>
             <option value="workflow">Workflow</option>
+            <option value="task">Task</option>
+            <option value="conversation">Conversation</option>
           </select>
           <input
             type="text"
@@ -334,10 +358,14 @@ export function MemoryScreen() {
                         className="studio-input h-7 rounded-lg px-2 text-[11px]"
                       >
                         <option value="project">Project</option>
+                        <option value="professional">Professional</option>
+                        <option value="personal">Personal</option>
                         <option value="preference">Preference</option>
                         <option value="fact">Fact / Skill</option>
                         <option value="contact">Contact</option>
                         <option value="workflow">Workflow</option>
+                        <option value="task">Task</option>
+                        <option value="conversation">Conversation</option>
                       </select>
                       <div className="flex items-center gap-1">
                         <button

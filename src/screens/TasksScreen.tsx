@@ -16,6 +16,7 @@ import {
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -259,25 +260,54 @@ export function TasksScreen() {
     return `${formatShortDate(task.createdAt)} · 2:00 PM`;
   };
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [tasksRes, appRes] = await Promise.all([
-        apiClient.listTasks({ limit: 50 }),
-        apiClient.listPendingApprovals(),
-      ]);
-      setTasks(tasksRes.data.tasks);
-      setApprovals(appRes.data.approvals);
-    } catch (err) {
-      showToast("error", err instanceof ApiError ? err.message : "Failed to load scheduled tasks.");
-    } finally {
-      setLoading(false);
-    }
-  }, [showToast]);
+  const loadAll = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const [tasksRes, appRes] = await Promise.all([
+          apiClient.listTasks({ limit: 50 }),
+          apiClient.listPendingApprovals(),
+        ]);
+        setTasks(tasksRes.data.tasks);
+        setApprovals(appRes.data.approvals);
+      } catch (err) {
+        if (!silent) {
+          showToast("error", err instanceof ApiError ? err.message : "Failed to load scheduled tasks.");
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [showToast]
+  );
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  // Live progress: while any task is active, refresh list + selected detail
+  // silently so step/approval progress appears without manual reloads.
+  useEffect(() => {
+    const ACTIVE = ["queued", "running", "awaiting_approval", "paused"];
+    const timer = window.setInterval(() => {
+      const hasActive =
+        tasks.some((t) => ACTIVE.includes(t.status)) ||
+        (selectedTask !== null && ACTIVE.includes(selectedTask.status));
+      if (!hasActive) return;
+      void loadAll(true);
+      if (selectedTask) {
+        const selectedId = selectedTask.id;
+        apiClient
+          .getTask(selectedId)
+          .then((detail) => {
+            setSelectedTask(detail.data.task);
+            setSelectedEvents(detail.data.events);
+          })
+          .catch(() => null);
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [loadAll, selectedTask, tasks]);
 
   const selectTask = async (taskId: string) => {
     try {
@@ -393,13 +423,17 @@ export function TasksScreen() {
     }
   };
 
-  const handleTaskAction = async (taskId: string, action: "pause" | "resume" | "cancel") => {
+  const handleTaskAction = async (
+    taskId: string,
+    action: "pause" | "resume" | "cancel" | "retry"
+  ) => {
     setActingId(taskId);
     try {
       if (action === "pause") await apiClient.pauseTask(taskId);
       if (action === "resume") await apiClient.resumeTask(taskId);
       if (action === "cancel") await apiClient.cancelTask(taskId);
-      showToast("info", `Task ${action}d.`);
+      if (action === "retry") await apiClient.retryTask(taskId);
+      showToast("info", action === "retry" ? "Task queued for retry." : `Task ${action}d.`);
       await loadAll();
       await selectTask(taskId);
     } catch (err) {
@@ -835,6 +869,20 @@ export function TasksScreen() {
                     </button>
                   )}
 
+                  {(selectedTask.status === "failed" || selectedTask.status === "cancelled") && (
+                    <button
+                      type="button"
+                      disabled={actingId === selectedTask.id}
+                      onClick={() => handleTaskAction(selectedTask.id, "retry")}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 text-xs font-medium text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${actingId === selectedTask.id ? "animate-spin" : ""}`}
+                      />
+                      Retry Task
+                    </button>
+                  )}
+
                   {selectedTask.status !== "completed" && selectedTask.status !== "cancelled" && (
                     <button
                       type="button"
@@ -889,25 +937,55 @@ export function TasksScreen() {
                     Execution Plan ({selectedTask.steps.length} steps)
                   </p>
                   <div className="space-y-1.5">
-                    {selectedTask.steps.map((step) => (
-                      <div
-                        key={step.id}
-                        className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#141B2D]/70 px-3 py-2 text-xs"
-                      >
-                        <div className="flex items-center gap-2.5">
-                          <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#00D4FF]/15 font-mono text-[10px] font-bold text-[#00D4FF]">
-                            {step.sequenceNumber}
-                          </span>
-                          <span className="font-mono text-[11px] text-[#00D4FF]">{step.toolName}</span>
-                          <span className="text-zinc-200">{step.action}</span>
+                    {selectedTask.steps.map((step) => {
+                      const stepOutput = step.outputData as
+                        | { summary?: string; verified?: boolean }
+                        | null
+                        | undefined;
+                      const statusTone =
+                        step.status === "completed"
+                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                          : step.status === "failed"
+                            ? "border-rose-500/30 bg-rose-500/10 text-rose-400"
+                            : step.status === "running"
+                              ? "border-sky-500/30 bg-sky-500/10 text-sky-300"
+                              : step.status === "awaiting_approval"
+                                ? "border-amber-500/30 bg-amber-500/10 text-amber-400"
+                                : "border-white/10 bg-white/5 text-zinc-400";
+                      return (
+                        <div
+                          key={step.id}
+                          className="rounded-xl border border-white/[0.07] bg-[#141B2D]/70 px-3 py-2 text-xs"
+                        >
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-2.5">
+                              <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#00D4FF]/15 font-mono text-[10px] font-bold text-[#00D4FF]">
+                                {step.sequenceNumber}
+                              </span>
+                              <span className="font-mono text-[11px] text-[#00D4FF]">{step.toolName}</span>
+                              <span className="text-zinc-200">{step.action}</span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              {step.requiresApproval && (
+                                <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-400">
+                                  Approval Gated
+                                </span>
+                              )}
+                              <span
+                                className={`rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${statusTone}`}
+                              >
+                                {step.status.replace(/_/g, " ")}
+                              </span>
+                            </div>
+                          </div>
+                          {stepOutput?.summary && (
+                            <p className="mt-1 pl-8 text-[11px] leading-relaxed text-zinc-400">
+                              {stepOutput.summary}
+                            </p>
+                          )}
                         </div>
-                        {step.requiresApproval && (
-                          <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-400">
-                            Approval Gated
-                          </span>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -931,13 +1009,16 @@ export function TasksScreen() {
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                     Activity Log
                   </p>
-                  {selectedEvents.slice(-4).map((ev) => (
+                  {selectedEvents.slice(-12).map((ev) => (
                     <div
                       key={ev.id}
-                      className="flex items-center justify-between text-[11px] text-zinc-400"
+                      className="flex items-center justify-between gap-3 text-[11px] text-zinc-400"
                     >
-                      <span>{String(ev.eventData?.message || ev.eventType)}</span>
-                      <span>{formatTimestamp(ev.createdAt)}</span>
+                      <span className="min-w-0 truncate">
+                        <span className="font-mono text-zinc-500">{ev.eventType}</span>
+                        {ev.eventData?.message ? ` — ${String(ev.eventData.message)}` : ""}
+                      </span>
+                      <span className="shrink-0">{formatTimestamp(ev.createdAt)}</span>
                     </div>
                   ))}
                 </div>

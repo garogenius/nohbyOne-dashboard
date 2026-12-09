@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  AudioLines,
   Check,
   Copy,
   Folder,
@@ -43,6 +44,11 @@ import {
   finalizeAssistantExecution,
   resolveImmediateClientAction,
 } from "../lib/localAgent";
+import {
+  connectGeminiLiveVoice,
+  type GeminiLiveHandle,
+  type LiveOrbState,
+} from "../lib/geminiLive";
 import {
   isSpeechRecognitionSupported,
   speakText,
@@ -140,6 +146,8 @@ export function AssistantScreen() {
 
   // Voice capture
   const [voiceActive, setVoiceActive] = useState(false);
+  const [liveVoiceState, setLiveVoiceState] = useState<LiveOrbState>("idle");
+  const liveHandleRef = useRef<GeminiLiveHandle | null>(null);
   const [interimTranscript, setInterimTranscript] = useState("");
   const voiceHandleRef = useRef<VoiceSessionHandle | null>(null);
 
@@ -233,6 +241,8 @@ export function AssistantScreen() {
     return () => {
       client.disconnect();
       voiceHandleRef.current?.cancel();
+      liveHandleRef.current?.close();
+      liveHandleRef.current = null;
       stopSpeaking();
     };
   }, []);
@@ -287,6 +297,30 @@ export function AssistantScreen() {
     async (textOverride?: string, inputType: "text" | "voice" = "text") => {
       const content = (textOverride ?? composer).trim();
       if (!content || sending) return;
+
+      // Gemini Live session active: typed messages go over the live socket
+      // (spoken replies stream back as audio) instead of a REST round-trip.
+      if (liveHandleRef.current && inputType === "text") {
+        liveHandleRef.current.sendText(content);
+        if (!textOverride) setComposer("");
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `temp-live-${Date.now()}`,
+            conversationId: activeIdRef.current || "pending",
+            userId: user?.id || "",
+            role: "user",
+            content,
+            inputType,
+            attachments: [],
+            modelProvider: null,
+            modelName: null,
+            tokenUsage: {},
+            createdAt: new Date().toISOString(),
+          },
+        ]);
+        return;
+      }
 
       setSending(true);
       setStreamingText("");
@@ -380,6 +414,7 @@ export function AssistantScreen() {
             voiceType: voiceSettings?.voiceType || "female",
             pitch: voiceSettings?.ttsPitch,
             rate: voiceSettings?.ttsRate ?? 1.0,
+            strategy: voiceSettings?.ttsStrategy,
             onStart: () => setSpeakingMessageId(msgId),
             onEnd: () => setSpeakingMessageId(null),
           });
@@ -440,9 +475,46 @@ export function AssistantScreen() {
     });
   };
 
+  const toggleLiveVoice = async () => {
+    if (liveHandleRef.current) {
+      liveHandleRef.current.close();
+      liveHandleRef.current = null;
+      setLiveVoiceState("idle");
+      showToast("info", "Gemini Live voice session ended.");
+      return;
+    }
+    // One audio owner at a time: stop browser SR + TTS first.
+    voiceHandleRef.current?.cancel();
+    voiceHandleRef.current = null;
+    setVoiceActive(false);
+    stopSpeaking();
+    setSpeakingMessageId(null);
+    try {
+      const handle = await connectGeminiLiveVoice({
+        onState: (state) => setLiveVoiceState(state),
+        onReady: (info) =>
+          showToast("success", `Live voice connected (${info.voice} · ${info.language}). Speak naturally — interrupt anytime.`),
+        onError: (message) => {
+          showToast("error", message);
+          liveHandleRef.current = null;
+          setLiveVoiceState("idle");
+        },
+      });
+      liveHandleRef.current = handle;
+    } catch (err) {
+      showToast(
+        "error",
+        err instanceof Error ? err.message : "Could not start Gemini Live voice."
+      );
+    }
+  };
+
   const handleStopAudio = () => {
     voiceHandleRef.current?.cancel();
     voiceHandleRef.current = null;
+    if (liveHandleRef.current) {
+      liveHandleRef.current.interrupt();
+    }
     stopSpeaking();
     setVoiceActive(false);
     setSpeakingMessageId(null);
@@ -470,6 +542,7 @@ export function AssistantScreen() {
       voiceType: voiceSettings?.voiceType || "female",
       pitch: voiceSettings?.ttsPitch,
       rate: voiceSettings?.ttsRate ?? 1.0,
+      strategy: voiceSettings?.ttsStrategy,
       onStart: () => setSpeakingMessageId(msg.id),
       onEnd: () => setSpeakingMessageId(null),
     });
@@ -1249,6 +1322,13 @@ export function AssistantScreen() {
               <span className="truncate italic">{interimTranscript}</span>
             </div>
           )}
+          {liveVoiceState !== "idle" && (
+            <div className="mx-auto mb-1.5 flex max-w-3xl items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] text-emerald-500">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+              <span className="capitalize">Gemini Live voice · {liveVoiceState}</span>
+              <span className="text-emerald-400/70">— speak to talk, type to send text, interrupt anytime</span>
+            </div>
+          )}
 
           <form
             onSubmit={(e) => {
@@ -1286,7 +1366,25 @@ export function AssistantScreen() {
                 {voiceActive ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
               </button>
 
-              {(voiceActive || speakingMessageId) && (
+              <button
+                type="button"
+                onClick={() => void toggleLiveVoice()}
+                title={
+                  liveVoiceState !== "idle"
+                    ? "End Gemini Live voice session"
+                    : "Start Gemini Live voice (experimental — needs a Gemini API key)"
+                }
+                className={`flex h-8 items-center justify-center gap-1 rounded-xl px-2 text-[10px] font-semibold transition ${
+                  liveVoiceState !== "idle"
+                    ? "bg-emerald-500 text-[#08142E] shadow-[0_0_12px_rgba(16,185,129,0.5)]"
+                    : "border border-white/[0.1] bg-[#161E30] text-zinc-300 hover:border-emerald-500/50 hover:text-white"
+                }`}
+              >
+                <AudioLines className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Live</span>
+              </button>
+
+              {(voiceActive || speakingMessageId || liveVoiceState !== "idle") && (
                 <button
                   type="button"
                   onClick={handleStopAudio}

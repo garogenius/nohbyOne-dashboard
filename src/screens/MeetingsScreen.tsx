@@ -20,28 +20,46 @@ import {
   Play,
   Plus,
   Radio,
+  RefreshCw,
   RotateCw,
   Save,
   Send,
   Shield,
   Square,
   Trash2,
-  Volume2,
   X,
 } from "lucide-react";
 
 import { ApiError, apiClient } from "../lib/api";
 import { cleanDisplayText, cleanFirstPersonAnswer } from "../lib/formatText";
 import {
+  SENSITIVITY_OPTIONS,
+  commitDelayMs,
+  confidenceBand,
+  minWordsForSensitivity,
+  normalizeForDedupe,
+  parseSensitivity,
+  type Sensitivity,
+} from "../lib/questionDetection";
+import {
   isSpeechRecognitionSupported,
-  speakText,
   startLocalVoiceRecognition,
   startMicLevelMonitor,
-  stopSpeaking,
   type VoiceSessionHandle,
 } from "../lib/voice";
+import {
+  isSystemAudioSupported,
+  startSystemAudioCapture,
+  type SystemAudioChunkMs,
+  type SystemAudioHandle,
+} from "../lib/systemAudio";
 import { useAppStore } from "../store/useAppStore";
-import type { MeetingItem } from "../types/api";
+import type {
+  InterviewCoachConfig,
+  MeetingAnalytics,
+  MeetingItem,
+  MeetingTranscriptItem,
+} from "../types/api";
 
 interface ScheduledCalendarMeeting {
   id: string;
@@ -140,9 +158,12 @@ export function MeetingsScreen() {
     origH: number;
   } | null>(null);
 
-  const [activeTab, setActiveTab] = useState<"transcript" | "notes" | "audio" | "calendar">(
-    "transcript"
-  );
+  const [activeTab, setActiveTab] = useState<
+    "transcript" | "notes" | "audio" | "calendar" | "analytics"
+  >("transcript");
+  const [analyticsData, setAnalyticsData] = useState<MeetingAnalytics | null>(null);
+  const [analyticsDays, setAnalyticsDays] = useState(30);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [isListening, setIsListening] = useState<boolean>(() => {
     if (typeof window !== "undefined") {
       return sessionStorage.getItem("nohbyone.meetingMicOn") === "true";
@@ -152,6 +173,44 @@ export function MeetingsScreen() {
   const [liveCaption, setLiveCaption] = useState("");
   const [manualInput, setManualInput] = useState("");
   const [pushingTasks, setPushingTasks] = useState(false);
+
+  // Live question-detection controls: sensitivity, STT confidence, answer
+  // generation state, audio input device, and interview-coach personality.
+  const [sensitivity, setSensitivity] = useState<Sensitivity>(() =>
+    parseSensitivity(localStorage.getItem("nohbyone.meetingSensitivity"))
+  );
+  const [sttConfidence, setSttConfidence] = useState<number | null>(null);
+  const [isGeneratingAnswer, setIsGeneratingAnswer] = useState(false);
+  const [regeneratingSegmentId, setRegeneratingSegmentId] = useState<string | null>(null);
+  const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedAudioDeviceId, setSelectedAudioDeviceId] = useState<string>(
+    () => localStorage.getItem("nohbyone.meetingMicDevice") || ""
+  );
+  const [isMicTesting, setIsMicTesting] = useState(false);
+  const [isSystemCapturing, setIsSystemCapturing] = useState(false);
+  const [systemChunkMs, setSystemChunkMs] = useState<SystemAudioChunkMs>(5000);
+  const [systemLevel, setSystemLevel] = useState(0);
+  const [systemAudioStatus, setSystemAudioStatus] = useState(
+    "Shared tab/window audio is off."
+  );
+  const [coachConfig, setCoachConfig] = useState<InterviewCoachConfig>(() => {
+    const stored = (() => {
+      try {
+        return JSON.parse(localStorage.getItem("nohbyone.interviewCoach") || "null");
+      } catch {
+        return null;
+      }
+    })() as Partial<InterviewCoachConfig> | null;
+    const fromProfile = (
+      user?.profile?.professionalProfile?.interviewCoach ?? null
+    ) as Partial<InterviewCoachConfig> | null;
+    const merged = { ...(stored || {}), ...(fromProfile || {}) };
+    return {
+      personality: typeof merged.personality === "string" ? merged.personality : "natural",
+      complexity: typeof merged.complexity === "string" ? merged.complexity : "senior",
+      answerLength: typeof merged.answerLength === "string" ? merged.answerLength : "auto",
+    };
+  });
 
   // Meeting Notes & Document Generator
   const [notesByMeeting, setNotesByMeeting] = useState<Record<string, string>>(() => {
@@ -207,7 +266,11 @@ export function MeetingsScreen() {
   const interimCommitTimerRef = useRef<number | null>(null);
   const restartTimerRef = useRef<number | null>(null);
   const lastSentFinalRef = useRef<string>("");
-  const answerLockedRef = useRef<boolean>(false);
+  const listeningErrorToastAtRef = useRef(0);
+  const processedQuestionsRef = useRef<string[]>([]);
+  const testMicStopRef = useRef<(() => void) | null>(null);
+  const systemHandleRef = useRef<SystemAudioHandle | null>(null);
+  const systemCapturingRef = useRef(false);
 
   const currentNotes = selected ? notesByMeeting[selected.id] ?? selected.summary ?? "" : "";
 
@@ -219,6 +282,98 @@ export function MeetingsScreen() {
       return next;
     });
   };
+
+  // --- Audio input devices: enumerate, select, handle hot-unplug ----------
+  const refreshAudioDevices = useCallback(async () => {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      setAudioDevices(devices.filter((d) => d.kind === "audioinput"));
+    } catch {
+      // Device enumeration needs mic permission in some browsers; the list
+      // refreshes again automatically once listening starts.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAudioDevices();
+    const onDeviceChange = () => {
+      void refreshAudioDevices().then(() => {
+        // If the selected mic disappeared, fall back to the system default
+        // instead of failing every capture with an exact-device constraint.
+        navigator.mediaDevices
+          ?.enumerateDevices()
+          .then((devices) => {
+            const ids = devices.filter((d) => d.kind === "audioinput").map((d) => d.deviceId);
+            if (selectedAudioDeviceId && !ids.includes(selectedAudioDeviceId)) {
+              setSelectedAudioDeviceId("");
+              localStorage.removeItem("nohbyone.meetingMicDevice");
+              showToast("info", "Selected microphone was disconnected — using the system default mic.");
+            }
+          })
+          .catch(() => null);
+      });
+    };
+    navigator.mediaDevices?.addEventListener?.("devicechange", onDeviceChange);
+    return () => navigator.mediaDevices?.removeEventListener?.("devicechange", onDeviceChange);
+  }, [refreshAudioDevices, selectedAudioDeviceId, showToast]);
+
+  useEffect(() => {
+    void refreshAudioDevices();
+  }, [isListening, refreshAudioDevices]);
+
+  const handleSelectSensitivity = (value: Sensitivity) => {
+    setSensitivity(value);
+    localStorage.setItem("nohbyone.meetingSensitivity", value);
+  };
+
+  const handleSelectAudioDevice = (deviceId: string) => {
+    setSelectedAudioDeviceId(deviceId);
+    if (deviceId) localStorage.setItem("nohbyone.meetingMicDevice", deviceId);
+    else localStorage.removeItem("nohbyone.meetingMicDevice");
+  };
+
+  const handleCoachConfigChange = (patch: Partial<InterviewCoachConfig>) => {
+    const next = { ...coachConfig, ...patch };
+    setCoachConfig(next);
+    localStorage.setItem("nohbyone.interviewCoach", JSON.stringify(next));
+    apiClient.updateInterviewCoachConfig(next).catch(() => {
+      showToast("info", "Coach style saved on this device; could not sync it to your account.");
+    });
+  };
+
+  const handleTestMic = useCallback(async () => {
+    if (testMicStopRef.current) {
+      testMicStopRef.current();
+      testMicStopRef.current = null;
+      setIsMicTesting(false);
+      setWaveLevels(WAVE_BARS.map(() => 0.16));
+      return;
+    }
+    const stop = await startMicLevelMonitor(
+      (levels) => setWaveLevels(levels),
+      WAVE_BARS.length,
+      selectedAudioDeviceId || undefined
+    );
+    testMicStopRef.current = stop;
+    setIsMicTesting(true);
+    showToast("info", "Mic test running — speak and watch the level bars. Click Test Mic again to stop.");
+    window.setTimeout(() => {
+      if (testMicStopRef.current === stop) {
+        stop();
+        testMicStopRef.current = null;
+        setIsMicTesting(false);
+      }
+    }, 8000);
+  }, [selectedAudioDeviceId, showToast]);
+
+  const stopSystemAudio = useCallback(() => {
+    systemHandleRef.current?.stop();
+    systemHandleRef.current = null;
+    systemCapturingRef.current = false;
+    setIsSystemCapturing(false);
+    setSystemLevel(0);
+  }, []);
 
   const stopAudioCapture = useCallback((clearPersistence = true) => {
     isListeningRef.current = false;
@@ -240,6 +395,14 @@ export function MeetingsScreen() {
     stopMonitorRef.current = null;
     setWaveLevels(WAVE_BARS.map(() => 0.16));
     setLiveCaption("");
+    setSttConfidence(null);
+    testMicStopRef.current?.();
+    testMicStopRef.current = null;
+    setIsMicTesting(false);
+    systemHandleRef.current?.stop();
+    systemHandleRef.current = null;
+    systemCapturingRef.current = false;
+    setIsSystemCapturing(false);
     window.dispatchEvent(new CustomEvent("nohby-manual-mic", { detail: { active: false } }));
   }, []);
 
@@ -266,6 +429,9 @@ export function MeetingsScreen() {
       try {
         let stream: MediaStream;
         let isVideo = false;
+        const micAudioConstraint: MediaTrackConstraints | boolean = selectedAudioDeviceId
+          ? { deviceId: { exact: selectedAudioDeviceId } }
+          : true;
 
         if (recordingMode === "screen" && navigator.mediaDevices.getDisplayMedia) {
           try {
@@ -277,7 +443,9 @@ export function MeetingsScreen() {
 
             // Try mixing microphone audio with display audio
             try {
-              const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+              const micStream = await navigator.mediaDevices.getUserMedia({
+                audio: micAudioConstraint,
+              });
               const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
               const dest = audioCtx.createMediaStreamDestination();
               if (displayStream.getAudioTracks().length > 0) {
@@ -297,10 +465,10 @@ export function MeetingsScreen() {
             }
           } catch {
             // User cancelled screen picker, fall back to mic
-            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            stream = await navigator.mediaDevices.getUserMedia({ audio: micAudioConstraint });
           }
         } else {
-          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          stream = await navigator.mediaDevices.getUserMedia({ audio: micAudioConstraint });
         }
 
         recordedChunksRef.current = [];
@@ -359,7 +527,7 @@ export function MeetingsScreen() {
         showToast("error", "Permission is required to record session.");
       }
     },
-    [isRecordingAudio, recordingMode, showToast]
+    [isRecordingAudio, recordingMode, selectedAudioDeviceId, showToast]
   );
 
   const loadMeetings = useCallback(async () => {
@@ -391,13 +559,23 @@ export function MeetingsScreen() {
     async (meetingId: string, text: string, speaker = "Interviewer") => {
       const clean = text.trim();
       if (!clean) return;
+      // Local duplicate guard (the backend enforces the same rule): STT can
+      // deliver interim and final versions of one utterance back to back.
+      const normalized = normalizeForDedupe(clean);
+      if (processedQuestionsRef.current.includes(normalized)) return;
+      processedQuestionsRef.current = [
+        ...processedQuestionsRef.current.slice(-19),
+        normalized,
+      ];
+      setIsGeneratingAnswer(true);
       try {
         const res = await apiClient.appendMeetingTranscript(meetingId, {
           speaker,
           content: clean,
         });
-        if (res.data.transcript?.aiHint) {
-          answerLockedRef.current = true;
+        if (res.data.duplicate) {
+          // Backend already holds this exact question — do not append twice.
+          return;
         }
         setSelected((prev) => {
           if (!prev || prev.id !== meetingId) return prev;
@@ -409,11 +587,101 @@ export function MeetingsScreen() {
           };
         });
       } catch {
-        // Silent
+        // The question was heard but no answer came back — tell the user
+        // instead of silently dropping the caption (throttled: segments
+        // can arrive several times per minute while the backend is down).
+        const now = Date.now();
+        if (now - listeningErrorToastAtRef.current > 10_000) {
+          listeningErrorToastAtRef.current = now;
+          showToast(
+            "error",
+            "Question heard, but the backend could not generate an answer. Check your connection and try again."
+          );
+        }
+      } finally {
+        setIsGeneratingAnswer(false);
       }
     },
-    []
+    [showToast]
   );
+
+  const handleRegenerateSegment = useCallback(
+    async (segment: MeetingTranscriptItem, style: "shorter" | "detailed") => {
+      if (!selected || regeneratingSegmentId) return;
+      setRegeneratingSegmentId(segment.id);
+      try {
+        const res = await apiClient.regenerateMeetingTranscript(selected.id, segment.id, style);
+        setSelected((prev) =>
+          prev
+            ? {
+                ...prev,
+                transcripts: (prev.transcripts || []).map((s) =>
+                  s.id === segment.id ? res.data.transcript : s
+                ),
+              }
+            : prev
+        );
+        showToast("success", style === "shorter" ? "Shorter answer ready." : "Detailed answer ready.");
+      } catch (err) {
+        showToast(
+          "error",
+          err instanceof ApiError ? err.message : "Could not regenerate the answer."
+        );
+      } finally {
+        setRegeneratingSegmentId(null);
+      }
+    },
+    [regeneratingSegmentId, selected, showToast]
+  );
+
+  const startSystemAudio = useCallback(async () => {
+    if (!selected) return;
+    if (!isSystemAudioSupported()) {
+      showToast(
+        "error",
+        "Shared tab/window audio is not supported in this browser — use Chrome or Edge on desktop, or use the microphone source."
+      );
+      setSystemAudioStatus("Not supported in this browser (Chrome/Edge desktop required).");
+      return;
+    }
+    try {
+      const handle = await startSystemAudioCapture({
+        chunkMs: systemChunkMs,
+        language: voiceSettings?.inputLanguage || "en-US",
+        callbacks: {
+          onTranscript: (text, meta) => {
+            setLiveCaption(text);
+            sendTranscriptSegment(selected.id, text, "Interviewer");
+            if (meta.requiresLocalEngine) {
+              setSystemAudioStatus(
+                "Heard audio, but no Whisper engine is configured — connect an OpenAI-compatible provider key in Settings."
+              );
+            }
+          },
+          onLevel: (level) => setSystemLevel(level),
+          onStatus: (status) => setSystemAudioStatus(status),
+          onError: (message) => {
+            showToast("error", message);
+            setSystemAudioStatus(message);
+            systemCapturingRef.current = false;
+            setIsSystemCapturing(false);
+            systemHandleRef.current = null;
+          },
+        },
+      });
+      systemHandleRef.current = handle;
+      systemCapturingRef.current = true;
+      setIsSystemCapturing(true);
+      showToast(
+        "success",
+        "Capturing shared tab/window audio. Questions will be transcribed in chunks and answered automatically."
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not start shared audio capture.";
+      showToast("error", message.replace(/^SYSTEM_AUDIO_[A-Z_]+: /, "").replace(/^NO_AUDIO_TRACK: /, ""));
+      setSystemAudioStatus(message.replace(/^SYSTEM_AUDIO_[A-Z_]+: /, ""));
+    }
+  }, [selected, sendTranscriptSegment, showToast, systemChunkMs, voiceSettings?.inputLanguage]);
 
   const startMeetingRecognitionLoop = useCallback(
     (activeMeetingId: string) => {
@@ -421,20 +689,12 @@ export function MeetingsScreen() {
       lastSentFinalRef.current = "";
       voiceHandleRef.current = startLocalVoiceRecognition({
         language: voiceSettings?.inputLanguage || "en-US",
-        onInterim: (fullText: string) => {
-          if (answerLockedRef.current) {
-            const low = fullText.toLowerCase();
-            if (
-              low.includes("next question") ||
-              low.includes("clear") ||
-              low.includes("new question")
-            ) {
-              answerLockedRef.current = false;
-              lastSentFinalRef.current = fullText;
-              setLiveCaption("");
-            }
-            return;
-          }
+        onInterim: (fullText: string, confidence: number) => {
+          if (confidence > 0) setSttConfidence(confidence);
+          // Shared-audio transcription owns the pipeline while active —
+          // ignoring mic captions prevents duplicate processing of the
+          // same interview audio heard through speakers.
+          if (systemCapturingRef.current) return;
           const prevSent = lastSentFinalRef.current;
           const pendingDelta = fullText.startsWith(prevSent)
             ? fullText.slice(prevSent.length).trim()
@@ -446,30 +706,26 @@ export function MeetingsScreen() {
             window.clearTimeout(interimCommitTimerRef.current);
           }
           if (pendingDelta) {
-            interimCommitTimerRef.current = window.setTimeout(() => {
-              lastSentFinalRef.current = fullText;
-              setLiveCaption("");
-              sendTranscriptSegment(activeMeetingId, pendingDelta, "Interviewer");
-            }, 850);
+            // Commit only once the utterance is long enough (or ends a
+            // sentence), waiting `commitDelayMs` of silence as configured
+            // by sensitivity — this is the end-of-question detection.
+            const wordCount = pendingDelta.split(/\s+/).filter(Boolean).length;
+            const sentenceFinal = /[?.!]["')\]]?\s*$/.test(pendingDelta);
+            if (wordCount >= minWordsForSensitivity(sensitivity) || sentenceFinal) {
+              interimCommitTimerRef.current = window.setTimeout(() => {
+                lastSentFinalRef.current = fullText;
+                setLiveCaption("");
+                sendTranscriptSegment(activeMeetingId, pendingDelta, "Interviewer");
+              }, commitDelayMs(pendingDelta, sensitivity));
+            }
           }
         },
-        onFinal: (fullText: string) => {
+        onFinal: (fullText: string, confidence: number) => {
+          if (confidence > 0) setSttConfidence(confidence);
+          if (systemCapturingRef.current) return;
           if (interimCommitTimerRef.current) {
             window.clearTimeout(interimCommitTimerRef.current);
             interimCommitTimerRef.current = null;
-          }
-          if (answerLockedRef.current) {
-            const low = fullText.toLowerCase();
-            if (
-              low.includes("next question") ||
-              low.includes("clear") ||
-              low.includes("new question")
-            ) {
-              answerLockedRef.current = false;
-              lastSentFinalRef.current = fullText;
-              setLiveCaption("");
-            }
-            return;
           }
           const prevSent = lastSentFinalRef.current;
           const delta = fullText.startsWith(prevSent)
@@ -485,6 +741,26 @@ export function MeetingsScreen() {
           if (msg === "not-allowed" || msg === "service-not-allowed") {
             showToast("error", "Microphone access denied by browser.");
             stopAudioCapture(true);
+            return;
+          }
+          // Other recognition failures used to loop silently forever while
+          // the UI kept showing "listening". Surface them (throttled,
+          // because the restart loop re-fires while the cause persists).
+          const messages: Record<string, string> = {
+            network:
+              "Browser speech service unreachable — live captions need Chrome/Edge with an internet connection.",
+            "audio-capture": "No microphone found. Connect a mic and allow microphone access for this site.",
+            "language-not-supported":
+              "Input language is not supported by browser speech recognition. Switch Voice input language to English (US) in Settings.",
+            "start-failed": "Microphone is busy with another listener — retrying automatically.",
+          };
+          const message = messages[msg];
+          if (message) {
+            const now = Date.now();
+            if (now - listeningErrorToastAtRef.current > 10_000) {
+              listeningErrorToastAtRef.current = now;
+              showToast("error", message);
+            }
           }
         },
         onEnd: () => {
@@ -497,7 +773,13 @@ export function MeetingsScreen() {
         },
       });
     },
-    [sendTranscriptSegment, showToast, stopAudioCapture, voiceSettings?.inputLanguage]
+    [
+      sendTranscriptSegment,
+      sensitivity,
+      showToast,
+      stopAudioCapture,
+      voiceSettings?.inputLanguage,
+    ]
   );
 
   const fetchConnectedCalendarMeetings = useCallback(async () => {
@@ -565,9 +847,14 @@ export function MeetingsScreen() {
       }
       window.dispatchEvent(new CustomEvent("nohby-manual-mic", { detail: { active: true } }));
 
-      startMicLevelMonitor((levels) => {
-        setWaveLevels(levels);
-      }, WAVE_BARS.length).then((stopFn) => {
+      void refreshAudioDevices();
+      startMicLevelMonitor(
+        (levels) => {
+          setWaveLevels(levels);
+        },
+        WAVE_BARS.length,
+        selectedAudioDeviceId || undefined
+      ).then((stopFn) => {
         stopMonitorRef.current = stopFn;
       });
 
@@ -576,8 +863,40 @@ export function MeetingsScreen() {
         void startLiveRecording(meetingObj);
       }
     },
-    [showToast, startLiveRecording, startMeetingRecognitionLoop]
+    [
+      refreshAudioDevices,
+      selectedAudioDeviceId,
+      showToast,
+      startLiveRecording,
+      startMeetingRecognitionLoop,
+    ]
   );
+
+  const loadAnalytics = useCallback(async () => {
+    setAnalyticsLoading(true);
+    try {
+      const res = await apiClient.getMeetingAnalytics(analyticsDays);
+      setAnalyticsData(res.data);
+    } catch (err) {
+      showToast(
+        "error",
+        err instanceof ApiError ? err.message : "Failed to load interview analytics."
+      );
+    } finally {
+      setAnalyticsLoading(false);
+    }
+  }, [analyticsDays, showToast]);
+
+  useEffect(() => {
+    if (activeTab === "analytics") void loadAnalytics();
+  }, [activeTab, loadAnalytics]);
+
+  // New session = fresh dedupe memory and confidence display.
+  useEffect(() => {
+    processedQuestionsRef.current = [];
+    setSttConfidence(null);
+    setLiveCaption("");
+  }, [selected?.id]);
 
   // Resume persistent mic if user left it On
   const resumedOnceRef = useRef(false);
@@ -831,11 +1150,11 @@ export function MeetingsScreen() {
         setActiveTab("audio");
         showToast("success", `Audio exported (${res.data.filename}).`);
       } else {
-        speakText(res.data.narrationText, {
-          language: voiceSettings?.inputLanguage || "en-US",
-          voiceType: voiceSettings?.voiceType || "female",
-        });
-        showToast("info", "Playing meeting audio briefing.");
+        // Meeting responses are text-only by design — never spoken aloud.
+        showToast(
+          "info",
+          "No audio file was returned. The meeting brief is available as text in Notes."
+        );
       }
     } catch (err) {
       showToast("error", err instanceof ApiError ? err.message : "Failed to convert meeting to audio.");
@@ -981,6 +1300,14 @@ export function MeetingsScreen() {
       ? selected.transcripts[selected.transcripts.length - 1]
       : null;
 
+  // Fully automatic capture means the candidate's own speech also becomes
+  // (conversation) segments. The answer panel must keep showing the most
+  // recent *answered* segment so the response never blanks while reading.
+  const latestAnsweredSegment =
+    selected?.transcripts && selected.transcripts.length > 0
+      ? ([...selected.transcripts].reverse().find((s) => s.aiHint) ?? null)
+      : null;
+
   // Sync External Screen-Share-Invisible Floating Stealth Card Window & Device Overlay
   const syncExternalStealthCard = useCallback(() => {
     // 1. Sync unified device background overlay
@@ -991,8 +1318,17 @@ export function MeetingsScreen() {
           meetingTitle: selected?.title,
           isListening,
           question: liveCaption || (latestSegment ? cleanDisplayText(latestSegment.content) : ""),
-          answer: latestSegment?.aiHint ? cleanFirstPersonAnswer(latestSegment.aiHint) : "",
-          autoSwitchToMeeting: Boolean(liveCaption || latestSegment?.aiHint),
+          answer: latestAnsweredSegment?.aiHint
+            ? cleanFirstPersonAnswer(latestAnsweredSegment.aiHint)
+            : "",
+          analysis: latestAnsweredSegment?.aiAnalysis
+            ? {
+                category: latestAnsweredSegment.aiAnalysis.category,
+                topic: latestAnsweredSegment.aiAnalysis.topic,
+                isFollowUp: latestAnsweredSegment.aiAnalysis.isFollowUp,
+              }
+            : undefined,
+          autoSwitchToMeeting: Boolean(liveCaption || latestAnsweredSegment?.aiHint),
         },
       })
     );
@@ -1017,11 +1353,11 @@ export function MeetingsScreen() {
           : "Waiting for question...");
     }
     if (aEl) {
-      aEl.textContent = latestSegment?.aiHint
-        ? cleanFirstPersonAnswer(latestSegment.aiHint)
+      aEl.textContent = latestAnsweredSegment?.aiHint
+        ? cleanFirstPersonAnswer(latestAnsweredSegment.aiHint)
         : "Your first-person response will appear here when a question is detected.";
     }
-  }, [isListening, latestSegment, liveCaption, selected]);
+  }, [isListening, latestAnsweredSegment, latestSegment, liveCaption, selected]);
 
   useEffect(() => {
     syncExternalStealthCard();
@@ -1333,7 +1669,8 @@ export function MeetingsScreen() {
                   <div className="flex h-4 w-24 items-center gap-0.5 overflow-hidden">
                     {WAVE_BARS.slice(0, 16).map((baseH, i) => {
                       const level = waveLevels[i] ?? 0.16;
-                      const h = isListening
+                      const live = isListening || isMicTesting;
+                      const h = live
                         ? Math.max(3, Math.min(16, Math.round(3 + level * 14)))
                         : Math.max(3, Math.round(baseH * 0.45));
                       return (
@@ -1341,12 +1678,151 @@ export function MeetingsScreen() {
                           key={i}
                           style={{ height: `${h}px` }}
                           className={`w-1 flex-1 rounded-full transition-all duration-75 ${
-                            isListening ? "bg-[#00D4FF]" : "bg-zinc-600/50"
+                            live ? "bg-[#00D4FF]" : "bg-zinc-600/50"
                           }`}
                         />
                       );
                     })}
                   </div>
+                </div>
+
+                {/* 1b. Live detection controls: mic device, mic test, sensitivity, coach style */}
+                <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 dark:border-white/[0.1] dark:bg-[#151C2C]">
+                  <select
+                    value={selectedAudioDeviceId}
+                    onChange={(e) => handleSelectAudioDevice(e.target.value)}
+                    title="Microphone for level meter and recording. Browser live captions use the system default microphone — set that mic as default in your OS for exact control."
+                    className="studio-input h-7 max-w-[170px] rounded-md px-1.5 text-[11px]"
+                  >
+                    <option value="">Default microphone</option>
+                    {audioDevices.map((d, i) => (
+                      <option key={d.deviceId || i} value={d.deviceId}>
+                        {d.label || `Microphone ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void handleTestMic()}
+                    title="Test the selected microphone against the level bars"
+                    className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
+                      isMicTesting
+                        ? "bg-sky-500/20 text-sky-700 dark:text-sky-300"
+                        : "text-zinc-600 hover:bg-zinc-200/70 dark:text-zinc-300 dark:hover:bg-white/10"
+                    }`}
+                  >
+                    <Mic className="h-3 w-3" />
+                    <span>{isMicTesting ? "Testing…" : "Test Mic"}</span>
+                  </button>
+                  <select
+                    value={sensitivity}
+                    onChange={(e) => handleSelectSensitivity(e.target.value as Sensitivity)}
+                    title="Question detection sensitivity: how much speech/silence makes a complete question"
+                    className="studio-input h-7 rounded-md px-1.5 text-[11px]"
+                  >
+                    {SENSITIVITY_OPTIONS.map((o) => (
+                      <option key={o.value} value={o.value}>
+                        Sensitivity: {o.value}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={coachConfig.personality}
+                    onChange={(e) => handleCoachConfigChange({ personality: e.target.value })}
+                    title="Answer personality"
+                    className="studio-input h-7 rounded-md px-1.5 text-[11px]"
+                  >
+                    <option value="natural">Natural</option>
+                    <option value="confident">Confident</option>
+                    <option value="technical">Technical</option>
+                    <option value="concise">Concise</option>
+                    <option value="senior">Senior style</option>
+                  </select>
+                  <select
+                    value={coachConfig.complexity}
+                    onChange={(e) => handleCoachConfigChange({ complexity: e.target.value })}
+                    title="Interview level the answers are pitched at"
+                    className="studio-input h-7 rounded-md px-1.5 text-[11px]"
+                  >
+                    <option value="junior">Junior level</option>
+                    <option value="mid">Mid level</option>
+                    <option value="senior">Senior level</option>
+                    <option value="lead">Technical Lead</option>
+                  </select>
+                  {(() => {
+                    const band = confidenceBand(sttConfidence);
+                    return band ? (
+                      <span
+                        className="rounded-full border border-zinc-200 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:border-white/10 dark:text-zinc-300"
+                        title="Browser speech-recognition confidence for the latest captured words"
+                      >
+                        STT {band.percent}% · {band.label}
+                      </span>
+                    ) : null;
+                  })()}
+                  {isGeneratingAnswer && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-600 dark:text-sky-300">
+                      <Loader2 className="h-3 w-3 animate-spin" /> Generating answer…
+                    </span>
+                  )}
+                </div>
+
+                {/* 1c. Audio Sources: microphone (browser SR) vs shared tab/window audio (Whisper chunks) */}
+                <div className="flex basis-full flex-wrap items-center gap-2 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-2 dark:border-white/[0.1] dark:bg-[#151C2C]">
+                  <span className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-300">
+                    Audio Sources
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                      isListening
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                        : "border-zinc-200 text-zinc-500 dark:border-white/10 dark:text-zinc-400"
+                    }`}
+                  >
+                    <Mic className="h-3 w-3" />
+                    Microphone {isListening ? "· captions live" : "· off"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      isSystemCapturing ? stopSystemAudio() : void startSystemAudio()
+                    }
+                    disabled={selected.status === "completed"}
+                    className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium transition disabled:opacity-50 ${
+                      isSystemCapturing
+                        ? "bg-rose-500/20 text-rose-600 dark:text-rose-300"
+                        : "bg-[#00D4FF]/15 text-sky-700 hover:bg-[#00D4FF]/25 dark:text-sky-300"
+                    }`}
+                  >
+                    <Radio className={`h-3 w-3 ${isSystemCapturing ? "animate-pulse" : ""}`} />
+                    {isSystemCapturing ? "Stop Sharing Audio" : "Share Tab/Window Audio"}
+                  </button>
+                  <select
+                    value={systemChunkMs}
+                    onChange={(e) =>
+                      setSystemChunkMs(Number(e.target.value) as SystemAudioChunkMs)
+                    }
+                    disabled={isSystemCapturing}
+                    title="Transcription chunk length for shared audio"
+                    className="studio-input h-7 rounded-md px-1.5 text-[11px]"
+                  >
+                    <option value={3000}>Chunks: 3s</option>
+                    <option value={5000}>Chunks: 5s</option>
+                    <option value={8000}>Chunks: 8s</option>
+                  </select>
+                  <div className="h-2.5 w-28 overflow-hidden rounded-full bg-zinc-200 dark:bg-white/10">
+                    <div
+                      className={`h-full rounded-full transition-all duration-100 ${
+                        isSystemCapturing ? "bg-emerald-500" : "bg-zinc-400"
+                      }`}
+                      style={{ width: `${Math.min(100, Math.max(2, systemLevel * 100))}%` }}
+                    />
+                  </div>
+                  <span className="basis-full text-[10px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                    {systemAudioStatus}
+                    {isSystemCapturing &&
+                      " While sharing, microphone captions pause so the same audio is never transcribed twice. Chrome captures only the tab/window you pick (enable 'Share tab audio'); this cannot capture audio from other apps silently."}
+                  </span>
                 </div>
 
                 {/* 2. Audio & Screen Record Toggle */}
@@ -1493,6 +1969,7 @@ export function MeetingsScreen() {
                   { id: "notes", label: "Notes & Document" },
                   { id: "audio", label: `Recordings (${savedAudioClips.length})` },
                   { id: "calendar", label: `Calendar (${scheduledMeetings.length})` },
+                  { id: "analytics", label: "Analytics" },
                 ] as const
               ).map((t) => (
                 <button
@@ -1516,8 +1993,23 @@ export function MeetingsScreen() {
               {activeTab === "transcript" && (
                 <div className="mx-auto max-w-3xl space-y-3">
                   {liveCaption && (
-                    <div className="rounded-xl border border-zinc-200 bg-zinc-50 px-4 py-2.5 text-xs text-zinc-800 dark:border-white/[0.1] dark:bg-[#151C2C] dark:text-zinc-300">
-                      Listening: &ldquo;{liveCaption}&rdquo;
+                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50 px-4 py-2.5 text-xs text-zinc-800 dark:border-white/[0.1] dark:bg-[#151C2C] dark:text-zinc-300">
+                      <span>
+                        Listening: &ldquo;{liveCaption}&rdquo;
+                      </span>
+                      {(() => {
+                        const band = confidenceBand(sttConfidence);
+                        return band ? (
+                          <span className="rounded-full border border-zinc-200 px-2 py-0.5 text-[10px] font-medium text-zinc-500 dark:border-white/10 dark:text-zinc-400">
+                            STT confidence {band.percent}% ({band.label})
+                          </span>
+                        ) : null;
+                      })()}
+                    </div>
+                  )}
+                  {isGeneratingAnswer && (
+                    <div className="flex items-center gap-2 rounded-xl border border-sky-200 bg-sky-50 px-4 py-2 text-xs text-sky-700 dark:border-sky-400/20 dark:bg-sky-400/10 dark:text-sky-300">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" /> Question captured — generating your answer…
                     </div>
                   )}
 
@@ -1558,6 +2050,29 @@ export function MeetingsScreen() {
                           {cleanDisplayText(seg.content)}
                         </p>
 
+                        {seg.aiAnalysis && seg.aiAnalysis.category !== "conversation" && (
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                            <span className="rounded-full border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-[10px] font-medium capitalize text-zinc-600 dark:border-white/10 dark:bg-white/5 dark:text-zinc-300">
+                              {seg.aiAnalysis.category.replace(/_/g, " ")}
+                            </span>
+                            {seg.aiAnalysis.topic && (
+                              <span className="rounded-full border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:border-white/10 dark:bg-white/5 dark:text-zinc-300">
+                                {seg.aiAnalysis.topic}
+                              </span>
+                            )}
+                            {seg.aiAnalysis.isFollowUp && (
+                              <span className="rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:border-sky-400/30 dark:bg-sky-400/10 dark:text-sky-300">
+                                Follow-up
+                              </span>
+                            )}
+                            {seg.aiAnalysis.uncertain && (
+                              <span className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-300">
+                                Capture unclear — verify wording
+                              </span>
+                            )}
+                          </div>
+                        )}
+
                         {seg.aiHint && (
                           <div className="mt-3 border-t border-zinc-200/80 pt-3 dark:border-white/[0.06]">
                             <div className="flex items-center justify-between">
@@ -1577,23 +2092,106 @@ export function MeetingsScreen() {
                                 >
                                   <Copy className="h-3 w-3" /> Copy
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    speakText(cleanFirstPersonAnswer(seg.aiHint), {
-                                      language: voiceSettings?.inputLanguage || "en-US",
-                                      voiceType: voiceSettings?.voiceType || "female",
-                                    })
-                                  }
-                                  className="inline-flex items-center gap-1 text-[11px] text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
-                                >
-                                  <Volume2 className="h-3 w-3" /> Speak
-                                </button>
                               </div>
                             </div>
                             <p className="mt-1 text-xs leading-relaxed text-zinc-900 dark:text-white">
                               {cleanFirstPersonAnswer(seg.aiHint)}
                             </p>
+
+                            {seg.aiAnalysis?.detailedExplanation && (
+                              <details className="mt-2.5 text-xs">
+                                <summary className="cursor-pointer font-medium text-zinc-500 dark:text-zinc-400">
+                                  Why this answer — detailed explanation
+                                </summary>
+                                <p className="mt-1 leading-relaxed text-zinc-600 dark:text-zinc-300">
+                                  {cleanDisplayText(seg.aiAnalysis.detailedExplanation)}
+                                </p>
+                              </details>
+                            )}
+
+                            {seg.aiAnalysis &&
+                              seg.aiAnalysis.supportingExperience.length > 0 && (
+                                <div className="mt-2.5 text-xs">
+                                  <p className="font-medium text-zinc-500 dark:text-zinc-400">
+                                    Supporting experience
+                                  </p>
+                                  <ul className="mt-1 space-y-1">
+                                    {seg.aiAnalysis.supportingExperience.map((exp, i) => (
+                                      <li
+                                        key={`${exp.organization}-${i}`}
+                                        className="leading-relaxed text-zinc-600 dark:text-zinc-300"
+                                      >
+                                        <span className="font-semibold text-zinc-800 dark:text-zinc-200">
+                                          {exp.organization}
+                                        </span>
+                                        {exp.responsibilities.length > 0 &&
+                                          ` — ${exp.responsibilities.join("; ")}`}
+                                        {exp.technologies.length > 0 &&
+                                          ` (${exp.technologies.join(", ")})`}
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              )}
+
+                            {seg.aiAnalysis && seg.aiAnalysis.possibleFollowUps.length > 0 && (
+                              <div className="mt-2.5 text-xs">
+                                <p className="font-medium text-zinc-500 dark:text-zinc-400">
+                                  Possible follow-up questions
+                                </p>
+                                <div className="mt-1 space-y-1.5">
+                                  {seg.aiAnalysis.possibleFollowUps.map((fu, i) => (
+                                    <div
+                                      key={i}
+                                      className="flex items-start justify-between gap-2"
+                                    >
+                                      <div className="leading-relaxed text-zinc-600 dark:text-zinc-300">
+                                        <p className="font-medium text-zinc-700 dark:text-zinc-200">
+                                          {fu.question}
+                                        </p>
+                                        {fu.suggestedResponse && <p>{fu.suggestedResponse}</p>}
+                                      </div>
+                                      {fu.suggestedResponse && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            navigator.clipboard
+                                              .writeText(cleanFirstPersonAnswer(fu.suggestedResponse))
+                                              .then(() => showToast("info", "Copied."))
+                                              .catch(() => null);
+                                          }}
+                                          className="inline-flex shrink-0 items-center gap-1 text-[11px] text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"
+                                        >
+                                          <Copy className="h-3 w-3" /> Copy
+                                        </button>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="mt-3 flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={regeneratingSegmentId === seg.id}
+                                onClick={() => void handleRegenerateSegment(seg, "shorter")}
+                                className="inline-flex items-center gap-1 rounded-md border border-zinc-200 px-2 py-1 text-[11px] font-medium text-zinc-600 transition hover:bg-zinc-50 disabled:opacity-50 dark:border-white/10 dark:text-zinc-300 dark:hover:bg-white/5"
+                              >
+                                {regeneratingSegmentId === seg.id ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : null}
+                                Shorter
+                              </button>
+                              <button
+                                type="button"
+                                disabled={regeneratingSegmentId === seg.id}
+                                onClick={() => void handleRegenerateSegment(seg, "detailed")}
+                                className="inline-flex items-center gap-1 rounded-md border border-zinc-200 px-2 py-1 text-[11px] font-medium text-zinc-600 transition hover:bg-zinc-50 disabled:opacity-50 dark:border-white/10 dark:text-zinc-300 dark:hover:bg-white/5"
+                              >
+                                More detailed
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -1625,6 +2223,221 @@ export function MeetingsScreen() {
                         <Send className="h-3.5 w-3.5" /> Add
                       </button>
                     </form>
+                  )}
+                </div>
+              )}
+
+              {/* TAB: ANALYTICS */}
+              {activeTab === "analytics" && (
+                <div className="mx-auto max-w-3xl space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-zinc-900 dark:text-white">
+                        Interview Analytics
+                      </h3>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        Measured from your recorded sessions. Recommendations are rule-based heuristics over those counts — not model judgments.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={analyticsDays}
+                        onChange={(e) => setAnalyticsDays(Number(e.target.value))}
+                        className="studio-input h-8 rounded-lg px-2 text-xs"
+                      >
+                        <option value={7}>Last 7 days</option>
+                        <option value={30}>Last 30 days</option>
+                        <option value={90}>Last 90 days</option>
+                        <option value={365}>Last year</option>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={analyticsLoading}
+                        onClick={() => void loadAnalytics()}
+                        className="btn-ivory inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs"
+                      >
+                        {analyticsLoading ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        )}
+                        Refresh
+                      </button>
+                    </div>
+                  </div>
+
+                  {analyticsLoading && !analyticsData ? (
+                    <p className="py-8 text-center text-xs text-zinc-500">Loading analytics…</p>
+                  ) : analyticsData && analyticsData.measured.sessions > 0 ? (
+                    <>
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                        {[
+                          { label: "Sessions", value: analyticsData.measured.sessions },
+                          { label: "Questions", value: analyticsData.measured.questions },
+                          {
+                            label: "Follow-up rate",
+                            value: `${Math.round(analyticsData.measured.followUpRate * 100)}%`,
+                          },
+                          {
+                            label: "Unclear captures",
+                            value: analyticsData.measured.uncertainCaptures,
+                          },
+                          {
+                            label: "Avg answer length",
+                            value: `${analyticsData.measured.avgAnswerLengthChars} chars`,
+                          },
+                        ].map((stat) => (
+                          <div
+                            key={stat.label}
+                            className="rounded-xl border border-zinc-200/80 bg-white p-3 dark:border-white/[0.07] dark:bg-[#131926]"
+                          >
+                            <p className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
+                              {stat.label}
+                            </p>
+                            <p className="mt-1 text-lg font-semibold text-zinc-900 dark:text-white">
+                              {stat.value}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+
+                      {analyticsData.categories.length > 0 && (
+                        <div className="rounded-xl border border-zinc-200/80 bg-white p-4 dark:border-white/[0.07] dark:bg-[#131926]">
+                          <p className="text-xs font-semibold text-zinc-900 dark:text-white">
+                            Question categories
+                          </p>
+                          <div className="mt-2 space-y-1.5">
+                            {analyticsData.categories.map((cat) => {
+                              const max = Math.max(
+                                1,
+                                ...analyticsData.categories.map((c) => c.count)
+                              );
+                              return (
+                                <div key={cat.category} className="flex items-center gap-2 text-xs">
+                                  <span className="w-36 shrink-0 capitalize text-zinc-500 dark:text-zinc-400">
+                                    {cat.category.replace(/_/g, " ")}
+                                  </span>
+                                  <div className="h-2 flex-1 overflow-hidden rounded-full bg-zinc-100 dark:bg-white/5">
+                                    <div
+                                      className="h-full rounded-full bg-sky-500"
+                                      style={{ width: `${Math.max(4, (cat.count / max) * 100)}%` }}
+                                    />
+                                  </div>
+                                  <span className="w-8 shrink-0 text-right font-medium text-zinc-700 dark:text-zinc-200">
+                                    {cat.count}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {analyticsData.topics.length > 0 && (
+                            <div className="mt-3 flex flex-wrap gap-1.5">
+                              {analyticsData.topics.map((t) => (
+                                <span
+                                  key={t.topic}
+                                  className="rounded-full border border-zinc-200 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:border-white/10 dark:text-zinc-300"
+                                >
+                                  {t.topic} · {t.count}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {analyticsData.weeklyTrend.length > 0 && (
+                        <div className="rounded-xl border border-zinc-200/80 bg-white p-4 dark:border-white/[0.07] dark:bg-[#131926]">
+                          <p className="text-xs font-semibold text-zinc-900 dark:text-white">
+                            Weekly questions
+                          </p>
+                          <div className="mt-2 flex items-end gap-2">
+                            {analyticsData.weeklyTrend.map((w) => {
+                              const max = Math.max(
+                                1,
+                                ...analyticsData.weeklyTrend.map((x) => x.questions)
+                              );
+                              return (
+                                <div key={w.period} className="flex flex-1 flex-col items-center gap-1">
+                                  <span className="text-[10px] font-medium text-zinc-500">{w.questions}</span>
+                                  <div
+                                    className="w-full rounded-t bg-emerald-500/80"
+                                    style={{
+                                      height: `${Math.max(6, (w.questions / max) * 72)}px`,
+                                    }}
+                                  />
+                                  <span className="text-[9px] text-zinc-400">
+                                    {w.period.slice(5)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {analyticsData.weakAreas.length > 0 && (
+                        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs dark:border-amber-400/20 dark:bg-amber-400/5">
+                          <p className="font-semibold text-amber-700 dark:text-amber-300">
+                            Weak areas (repeated unclear captures)
+                          </p>
+                          <ul className="mt-1.5 space-y-1 text-amber-800 dark:text-amber-200/80">
+                            {analyticsData.weakAreas.map((area) => (
+                              <li key={`${area.kind}-${area.area}`}>
+                                “{area.area}” — {area.uncertainCaptures} unclear of{" "}
+                                {area.questionCount} questions ({area.kind})
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      <div className="rounded-xl border border-zinc-200/80 bg-white p-4 dark:border-white/[0.07] dark:bg-[#131926]">
+                        <p className="text-xs font-semibold text-zinc-900 dark:text-white">
+                          Practice recommendations
+                        </p>
+                        <ul className="mt-1.5 space-y-1.5 text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
+                          {analyticsData.recommendations.map((rec, i) => (
+                            <li key={i} className="flex items-start gap-2">
+                              <span className="mt-0.5 shrink-0 rounded-full border border-zinc-200 px-1.5 py-px text-[9px] font-semibold uppercase text-zinc-400 dark:border-white/10">
+                                {rec.source.replace(/_/g, " ")}
+                              </span>
+                              <span>{rec.text}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      <div className="rounded-xl border border-zinc-200/80 bg-white p-4 dark:border-white/[0.07] dark:bg-[#131926]">
+                        <p className="text-xs font-semibold text-zinc-900 dark:text-white">
+                          Recent sessions
+                        </p>
+                        <div className="mt-2 space-y-1.5">
+                          {analyticsData.sessions.map((s) => (
+                            <div
+                              key={s.id}
+                              className="flex items-center justify-between gap-2 text-xs text-zinc-600 dark:text-zinc-300"
+                            >
+                              <span className="min-w-0 truncate font-medium text-zinc-800 dark:text-zinc-100">
+                                {s.title}
+                              </span>
+                              <span className="shrink-0 text-zinc-400">
+                                {new Date(s.startedAt).toLocaleDateString()} · {s.questionCount}{" "}
+                                questions
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="rounded-xl border border-zinc-200/80 bg-white px-5 py-10 text-center dark:border-white/[0.06] dark:bg-[#131926]">
+                      <p className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                        No sessions in this range yet
+                      </p>
+                      <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                        Start a listening session above — questions you capture will appear here as measured analytics.
+                      </p>
+                    </div>
                   )}
                 </div>
               )}
@@ -2027,6 +2840,21 @@ export function MeetingsScreen() {
               <div className="shrink-0 rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 dark:border-white/[0.08] dark:bg-[#0F1522]">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                   Question ({isListening ? "Listening Live" : "Ready"})
+                  {isGeneratingAnswer && (
+                    <span className="normal-case text-sky-500"> · Generating answer…</span>
+                  )}
+                  {!isGeneratingAnswer &&
+                    latestAnsweredSegment?.aiAnalysis &&
+                    latestAnsweredSegment.aiAnalysis.category !== "conversation" && (
+                      <span className="normal-case text-zinc-400">
+                        {" "}
+                        · {latestAnsweredSegment.aiAnalysis.category.replace(/_/g, " ")}
+                        {latestAnsweredSegment.aiAnalysis.topic
+                          ? ` / ${latestAnsweredSegment.aiAnalysis.topic}`
+                          : ""}
+                        {latestAnsweredSegment.aiAnalysis.isFollowUp ? " · follow-up" : ""}
+                      </span>
+                    )}
                 </p>
                 <p className="mt-1 line-clamp-2 text-sm text-zinc-900 dark:text-zinc-100">
                   {liveCaption ||
@@ -2043,58 +2871,30 @@ export function MeetingsScreen() {
                     <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                       Your Answer (First Person)
                     </p>
-                    {answerLockedRef.current && (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 text-[9px] font-medium text-emerald-600 dark:text-emerald-300">
-                        🔒 Locked (Read Freely)
-                      </span>
-                    )}
+                    <span className="text-[9px] font-medium text-zinc-400 dark:text-zinc-500">
+                      Auto-updates with each new question
+                    </span>
                   </div>
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        answerLockedRef.current = false;
-                        setLiveCaption("");
-                        showToast("info", "Answer unlocked. Listening for next question.");
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-600 hover:bg-emerald-500/20 dark:text-emerald-300"
-                    >
-                      <RotateCw className="h-2.5 w-2.5" /> Next Question
-                    </button>
-                    {latestSegment?.aiHint && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard
-                              .writeText(cleanFirstPersonAnswer(latestSegment.aiHint))
-                              .then(() => showToast("info", "Copied."))
-                              .catch(() => null);
-                          }}
-                          className="inline-flex items-center gap-1 text-[11px] text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-white"
-                        >
-                          <Copy className="h-3 w-3" /> Copy
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            stopSpeaking();
-                            speakText(cleanFirstPersonAnswer(latestSegment.aiHint), {
-                              language: voiceSettings?.inputLanguage || "en-US",
-                              voiceType: voiceSettings?.voiceType || "female",
-                            });
-                          }}
-                          className="inline-flex items-center gap-1 text-[11px] text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-white"
-                        >
-                          <Volume2 className="h-3.5 w-3.5" /> Speak
-                        </button>
-                      </>
+                    {latestAnsweredSegment?.aiHint && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard
+                            .writeText(cleanFirstPersonAnswer(latestAnsweredSegment.aiHint))
+                            .then(() => showToast("info", "Copied."))
+                            .catch(() => null);
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-white"
+                      >
+                        <Copy className="h-3 w-3" /> Copy
+                      </button>
                     )}
                   </div>
                 </div>
                 <div className="mt-1.5 flex-1 overflow-y-auto pr-1 text-[15px] leading-relaxed text-zinc-900 dark:text-white">
-                  {latestSegment?.aiHint
-                    ? cleanFirstPersonAnswer(latestSegment.aiHint)
+                  {latestAnsweredSegment?.aiHint
+                    ? cleanFirstPersonAnswer(latestAnsweredSegment.aiHint)
                     : "Your personalized first-person response will appear here as soon as a question is caught."}
                 </div>
               </div>

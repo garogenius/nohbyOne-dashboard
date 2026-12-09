@@ -25,6 +25,7 @@ import {
 } from "../lib/localAgent";
 import { getSelectedOrbStyle, type OrbStyleOption } from "../lib/orbStyle";
 import {
+  isCurrentlySpeaking,
   isSpeechRecognitionSupported,
   speakText,
   startLocalVoiceRecognition,
@@ -85,7 +86,9 @@ export function HomeScreen() {
   const voiceHandleRef = useRef<VoiceSessionHandle | null>(null);
   const voiceActiveRef = useRef<boolean>(voiceActive);
   const busyBusyRef = useRef<boolean>(false);
+  const sendingRef = useRef<boolean>(false);
   voiceActiveRef.current = voiceActive;
+  sendingRef.current = sending;
   busyBusyRef.current = sending || isAssistantSpeaking;
 
   const isDockOpen = dockHovered || dockPinned || showTextInput;
@@ -268,6 +271,7 @@ export function HomeScreen() {
             voiceType: voiceSettings?.voiceType || "female",
             pitch: voiceSettings?.ttsPitch,
             rate: voiceSettings?.ttsRate ?? 1.0,
+            strategy: voiceSettings?.ttsStrategy,
             onStart: () => setIsAssistantSpeaking(true),
             onEnd: () => setIsAssistantSpeaking(false),
           });
@@ -323,6 +327,13 @@ export function HomeScreen() {
       lastCommittedSpeechRef.current = "";
 
       const commitDelta = (fullText: string) => {
+        // Barge-in: user speech interrupts assistant playback immediately
+        // (an in-flight request still blocks committing, by design).
+        if (fullText.trim() && isCurrentlySpeaking()) {
+          stopSpeaking();
+          setIsAssistantSpeaking(false);
+          busyBusyRef.current = sendingRef.current;
+        }
         if (busyBusyRef.current) return;
         const prev = lastCommittedSpeechRef.current;
         const delta = fullText.startsWith(prev)
@@ -337,6 +348,11 @@ export function HomeScreen() {
       voiceHandleRef.current = startLocalVoiceRecognition({
         language: voiceSettings?.inputLanguage || "en-US",
         onInterim: (fullText: string) => {
+          if (fullText.trim() && isCurrentlySpeaking()) {
+            stopSpeaking();
+            setIsAssistantSpeaking(false);
+            busyBusyRef.current = sendingRef.current;
+          }
           if (busyBusyRef.current) return;
           const prev = lastCommittedSpeechRef.current;
           const pendingDelta = fullText.startsWith(prev)
